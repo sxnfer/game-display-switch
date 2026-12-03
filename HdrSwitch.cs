@@ -2801,9 +2801,39 @@ namespace HdrSwitch
 
             var found = new Dictionary<string, Found>();
             foreach (var kv in exes) Add(found, kv.Key, kv.Value);
-            foreach (var kv in folders)
-                if (kv.Value != null) Add(found, MainExe(kv.Key), kv.Value);   // null: a tool or a launcher (AddFolder)
+            var games = folders.Where(kv => kv.Value != null).ToList();   // null: a tool or a launcher (AddFolder)
+            string[] main = MainExes(games.Select(kv => kv.Key).ToList());
+            for (int i = 0; i < games.Count; i++) Add(found, main[i], games[i].Value);
             return found.Values.ToList();
+        }
+
+        /// <summary>
+        /// MainExe for each folder, in the folders' order. Looking through a game's folder is nearly all of a scan's
+        /// time, and one game's folder has nothing to do with the next, so up to four are looked through at once, at
+        /// the scan's own (below normal) priority. A folder that can't be looked through is logged and gives null.
+        /// </summary>
+        internal static string[] MainExes(IList<string> folders)
+        {
+            var result = new string[folders.Count];
+            int next = -1;
+            ThreadStart work = () =>
+            {
+                for (int i; (i = Interlocked.Increment(ref next)) < folders.Count; )
+                {
+                    int at = i;
+                    Try("game folder " + folders[at], () => result[at] = MainExe(folders[at]));
+                }
+            };
+            var others = new List<Thread>();
+            for (int n = Math.Min(Math.Min(4, Environment.ProcessorCount), folders.Count) - 1; n > 0; n--)
+            {
+                var t = new Thread(work) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "Game scan" };
+                t.Start();
+                others.Add(t);
+            }
+            work();   // the scan's own thread takes its share
+            foreach (var t in others) t.Join();
+            return result;
         }
 
         /// <summary>
@@ -2824,6 +2854,12 @@ namespace HdrSwitch
         internal static bool SkippedExe(string name)
         {
             return SkipExe.IsMatch(name);
+        }
+
+        /// <summary>True for a folder inside a game's folder that is never looked in for the game: redistributables, movies, …</summary>
+        internal static bool SkippedDir(string name)
+        {
+            return SkipDir.IsMatch(name);
         }
 
         /// <summary>"wallpaper_engine" → "wallpaper engine": _ and - as spaces, runs of spaces as one.</summary>
@@ -3113,30 +3149,41 @@ namespace HdrSwitch
                 AddFolder(folders, game, Path.GetFileName(game));
         }
 
-        /// <summary>The largest exe in a game folder (5 levels deep), skipping installers, redistributables and helpers.</summary>
-        static string MainExe(string folder)
+        /// <summary>
+        /// The largest exe in a game folder (5 levels deep), skipping installers, redistributables and helpers. Each
+        /// folder is listed once: the listing already says what is a folder and how large each file is, so no file is
+        /// asked about again.
+        /// </summary>
+        internal static string MainExe(string folder)
         {
             string best = null;
             long bestSize = 0;
             var stack = new Stack<KeyValuePair<string, int>>();
+            var below = new List<string>();
             stack.Push(new KeyValuePair<string, int>(folder, 0));
             while (stack.Count > 0)
             {
                 var cur = stack.Pop();
+                below.Clear();
                 try
                 {
-                    foreach (string f in Directory.EnumerateFiles(cur.Key, "*.exe"))
+                    foreach (var e in new DirectoryInfo(cur.Key).EnumerateFileSystemInfos())
                     {
-                        if (SkipExe.IsMatch(Path.GetFileNameWithoutExtension(f))) continue;
-                        long size = new FileInfo(f).Length;
-                        if (size > bestSize) { best = f; bestSize = size; }
+                        string name = e.Name;
+                        if ((e.Attributes & FileAttributes.Directory) != 0)
+                        {
+                            if (cur.Value < 5 && !SkipDir.IsMatch(name)) below.Add(name);
+                            continue;
+                        }
+                        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || SkipExe.IsMatch(name.Substring(0, name.Length - 4))) continue;
+                        long size = ((FileInfo)e).Length;
+                        if (size > bestSize) { best = Path.Combine(cur.Key, name); bestSize = size; }
                     }
-                    if (cur.Value < 5)
-                        foreach (string d in Directory.EnumerateDirectories(cur.Key))
-                            if (!SkipDir.IsMatch(Path.GetFileName(d))) stack.Push(new KeyValuePair<string, int>(d, cur.Value + 1));
                 }
                 catch (UnauthorizedAccessException) { }
                 catch (IOException) { }
+                // What was listed before a folder stopped being readable still counts, as its exes do.
+                foreach (string d in below) stack.Push(new KeyValuePair<string, int>(Path.Combine(cur.Key, d), cur.Value + 1));
             }
             return best;
         }
@@ -3193,8 +3240,22 @@ namespace HdrSwitch
         static readonly Dictionary<string, string> normalized = new Dictionary<string, string>(StringComparer.Ordinal);   // "Game.exe" → "game"
         static readonly int entrySize = Marshal.SizeOf(typeof(ProcessEntry));
 
-        /// <summary>The same, into a list the caller keeps: the scan runs up to four times a second (UI thread only).</summary>
+        /// <summary>
+        /// The same, into a list the caller keeps: the scan runs up to four times a second. Windows is asked for its
+        /// process list directly (SnapshotDirect); if it won't give it that way, the Toolhelp snapshot is used from
+        /// then on.
+        /// </summary>
         public static void Snapshot(List<KeyValuePair<int, string>> list)
+        {
+            if (direct && SnapshotDirect(list)) return;
+            direct = false;
+            SnapshotToolhelp(list);
+        }
+
+        static bool direct = true;
+
+        /// <summary>The process list from a Toolhelp snapshot: a section Windows fills, read one process per call.</summary>
+        internal static void SnapshotToolhelp(List<KeyValuePair<int, string>> list)
         {
             list.Clear();
             IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -3207,6 +3268,83 @@ namespace HdrSwitch
             }
             finally { Native.CloseHandle(snap); }
         }
+
+        // The direct way: NtQuerySystemInformation(SystemProcessInformation), which is what a Toolhelp snapshot is made
+        // from (and what .NET's Process.GetProcesses asks). It fills one buffer with every process, in a single call;
+        // Toolhelp copies that into a section and then maps and unmaps it for every process read from it. The buffer is
+        // kept between looks, and so is each process's name: a process is known by its id and the time it started, so a
+        // look makes a string only for a process that is new.
+        sealed class Known { public long Created; public string Name; public int Seen; }
+        static readonly Dictionary<int, Known> known = new Dictionary<int, Known>();
+        static readonly object directSync = new object();
+        static IntPtr directBuf;
+        static int directSize, look;
+
+        const int SystemProcessInformation = 5;
+        const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
+        // SYSTEM_PROCESS_INFORMATION: NextEntryOffset at 0, CreateTime at 0x20, then ImageName, a UNICODE_STRING (its
+        // length in bytes, and after the pointer-aligned gap its buffer), BasePriority in a pointer-sized slot, and
+        // UniqueProcessId. The same on 32-bit and 64-bit Windows, with the pointer's size.
+        const int OffNext = 0, OffCreated = 0x20, OffNameLength = 0x38;
+        static readonly int OffNameBuffer = 0x38 + IntPtr.Size, OffPid = 0x38 + 3 * IntPtr.Size, MinEntry = 0x38 + 4 * IntPtr.Size;
+
+        /// <summary>False if Windows didn't give the list this way (nothing is in list then).</summary>
+        internal static bool SnapshotDirect(List<KeyValuePair<int, string>> list)
+        {
+            list.Clear();
+            try
+            {
+                lock (directSync)
+                {
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        if (directBuf == IntPtr.Zero)
+                        {
+                            if (directSize == 0) directSize = 512 * 1024;
+                            directBuf = Marshal.AllocHGlobal(directSize);
+                        }
+                        int needed;
+                        int status = NtQuerySystemInformation(SystemProcessInformation, directBuf, directSize, out needed);
+                        if (status == 0) break;
+                        if (status != STATUS_INFO_LENGTH_MISMATCH || attempt >= 4) return false;
+                        // More processes and threads than fit: what is needed now, and room for some more to start.
+                        Marshal.FreeHGlobal(directBuf);
+                        directBuf = IntPtr.Zero;
+                        directSize = Math.Max(directSize * 2, needed + 64 * 1024);
+                    }
+                    look++;
+                    long at = (long)directBuf, end = at + directSize;
+                    while (true)
+                    {
+                        if (at + MinEntry > end) { list.Clear(); return false; }
+                        var e = (IntPtr)at;
+                        int pid = (int)(long)Marshal.ReadIntPtr(e, OffPid);
+                        long created = Marshal.ReadInt64(e, OffCreated);
+                        Known k;
+                        if (!known.TryGetValue(pid, out k) || k.Created != created)
+                        {
+                            int bytes = (ushort)Marshal.ReadInt16(e, OffNameLength);
+                            IntPtr name = Marshal.ReadIntPtr(e, OffNameBuffer);
+                            // The idle process (id 0) has no name; Toolhelp calls it this.
+                            string exe = bytes > 0 && name != IntPtr.Zero ? Marshal.PtrToStringUni(name, bytes / 2) : pid == 0 ? "[System Process]" : "";
+                            known[pid] = k = new Known { Created = created, Name = Lowered(exe) };
+                        }
+                        k.Seen = look;
+                        list.Add(new KeyValuePair<int, string>(pid, k.Name));
+                        int next = Marshal.ReadInt32(e, OffNext);
+                        if (next == 0) break;
+                        if (next < 0) { list.Clear(); return false; }
+                        at += next;
+                    }
+                    if (known.Count > list.Count + 256)   // processes that have ended: forgotten in one go, now and then
+                        foreach (int gone in known.Where(kv => kv.Value.Seen != look).Select(kv => kv.Key).ToList()) known.Remove(gone);
+                    return true;
+                }
+            }
+            catch (Exception) { list.Clear(); return false; }   // an ntdll without it, or a list that doesn't read as one
+        }
+
+        [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int needed);
 
         /// <summary>"Game.exe" → "game". Remembered, so a look at the process list doesn't cut and lower-case every name again.</summary>
         static string Lowered(string exe)
