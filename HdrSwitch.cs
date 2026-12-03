@@ -58,17 +58,6 @@ namespace HdrSwitch
                 Environment.ExitCode = TrayApp.RenderFlyout(args);
                 return;
             }
-            if (args.Contains("--render-island"))   // draws the island for one sample act into a PNG (Island.cs)
-            {
-                Environment.ExitCode = Island.RenderSample(args);
-                return;
-            }
-            if (args.Contains("--island-demo"))   // a preview of the island alone: before the mutex, so it runs beside an installed copy
-            {
-                Application.EnableVisualStyles();
-                Island.Demo();
-                return;
-            }
             using (var mutex = new Mutex(false, @"Local\HdrSwitch.SingleInstance"))
             {
                 bool mine;
@@ -156,9 +145,7 @@ namespace HdrSwitch
         readonly List<Hdr.Display> owned = new List<Hdr.Display>();   // displays this app switched to HDR
         ActiveMode res;                                               // the competitive mode this app set, while it is set
         Flyout flyout;
-        Island island;
-        bool islandOn = ReadSetting("Island", true);
-        readonly Stopwatch grace = new Stopwatch();   // since the grace period began: the island counts it down
+        readonly Stopwatch grace = new Stopwatch();   // since the grace period began: the flyout counts it down
         string notice;            // the latest setup hint, kept in the flyout's status card until things settle
         Updater.Release update;   // a newer release, once found
         bool updating;
@@ -205,8 +192,6 @@ namespace HdrSwitch
             LoadRecorders();
             LoadBrightness();
             flyout = new Flyout(this);
-            // Clicks pass through the island while a game runs or is about to start.
-            island = new Island(() => flyout.Toggle(), () => running.Count > 0 || steamTimeout.Enabled, IslandScreen, Notify, Trim);
 
             tray.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right) flyout.Toggle(); };
             tray.Visible = true;
@@ -268,7 +253,7 @@ namespace HdrSwitch
             trim.Tick += (s, e) => { trim.Dispose(); Trim(); };
             trim.Start();
 
-            if (updated) Announce(new Island.Act { Id = "update", Text = "Updated to " + Updater.CurrentText, Balloon = "Updated to " + Updater.CurrentText + "." });
+            if (updated) Notify("Updated to " + Updater.CurrentText + ".");
             if (open)
             {
                 var t = new System.Windows.Forms.Timer { Interval = 500 };
@@ -302,8 +287,7 @@ namespace HdrSwitch
         {
             update = r;
             flyout.Sync();
-            Announce(new Island.Act { Id = "update", Title = "Update available", Sub = "Version " + r.VersionText, Text = "Update available",
-                Balloon = "Version " + r.VersionText + " is available. Click the tray icon to update." });
+            Notify("Version " + r.VersionText + " is available. Click the tray icon to update.");
         }
 
         void InstallUpdate()
@@ -382,8 +366,7 @@ namespace HdrSwitch
                 var v = update.VersionText;
                 update = null;
                 flyout.Sync();
-                Announce(new Island.Act { Id = "update", Text = "Restart to finish", Title = "Updated to " + v, Sub = "Restart Display Switch to finish",
-                    Balloon = "Updated to " + v + " – restart Display Switch to finish." });
+                Notify("Updated to " + v + " – restart Display Switch to finish.");
             };
             t.Start();
         }
@@ -393,7 +376,7 @@ namespace HdrSwitch
             // The button says so for a moment before it opens up again with the reason underneath.
             updateStep = UpdateFailed;
             flyout.Sync();
-            Announce(new Island.Act { Id = "update", Text = "Update failed", Dot = Island.Mark.Critical, Balloon = "Update failed: " + error });
+            Notify("Update failed: " + error);
             var back = new System.Windows.Forms.Timer { Interval = 1400 };
             back.Tick += (s2, e2) =>
             {
@@ -446,7 +429,6 @@ namespace HdrSwitch
                 "exitWatched", h != IntPtr.Zero, "running", running.Count, "steamPending", steamTimeout.Enabled, "graceRunning", sdrTimer.Enabled);
 
             sdrTimer.Stop();
-            island.End("sdr");
             EndSteamWindow(name);
             bool late = Follow.Late(age, NoteLaunch(name, false));   // not late if Steam's Play switched before the game started
             // HDR first, the mode after it: switching HDR makes Windows reapply the saved display mode, which would
@@ -460,23 +442,14 @@ namespace HdrSwitch
             if ((hdr || mode) && late)
                 SwitchLog.Write("late", "exe", name, "ageMs", Follow.AgeText(age), "hdrSwitched", hdr, "modeSwitched", mode, SwitchLog.Then,
                     "the switch came after the game had started (more than " + Follow.LateMs + " ms, or for an unknown time): 'restart the game' is said once per game");
-            if (hdr || mode) AnnounceGame(name, hdr);
             if (hdr && res != null) CheckSoon(ModeKeeper.How.HdrVerify, 1500);   // some drivers reset the mode a moment after an HDR switch
             SwitchLog.Write("tracked", "pid", pid, "exe", name, "hdrSwitched", hdr, "modeSwitched", mode, "ours", OursText(res), "hdr", HdrText());
             StartGrace();   // e.g. HDR was about to go off when a game that only has a resolution started
             UpdateTray();
         }
 
-        /// <summary>The island: this game just got HDR, its resolution, or both.</summary>
-        void AnnounceGame(string name, bool hdr)
-        {
-            string sub = hdr ? "HDR on" + (res != null ? " · " + res.Text : "") : res.Text;
-            Announce(new Island.Act { Id = "game", Title = DisplayName(name), Sub = sub, Text = hdr ? "HDR on" : res.Mode.Text, Dot = hdr ? Island.Mark.Hdr : Island.Mark.On });
-        }
-
         /// <summary>
-        /// Starts the grace period if something this app switched is no longer needed, and counts it down on the island:
-        /// "SDR in 3s", or the resolution the screen goes back to.
+        /// Starts the grace period if something this app switched is no longer needed.
         /// </summary>
         void StartGrace()
         {
@@ -492,38 +465,14 @@ namespace HdrSwitch
             bool hdr = owned.Count > 0 && !HdrRunning();
             string what = hdr ? "SDR" : res != null && res.Back != null ? res.Back.Text : "Resolution";
             SwitchLog.Write("grace-start", "seconds", sdrDelay, "for", what, "ours", OursText(res), "hdrOwned", owned.Count, "running", running.Count);
-            Announce(new Island.Act { Id = "sdr", Hold = true, Dot = hdr ? Island.Mark.Hdr : Island.Mark.On,
-                Live = () => what + " in " + Math.Max(1, (int)Math.Ceiling((sdrDelay * 1000 - grace.ElapsedMilliseconds) / 1000.0)) + "s" });
         }
 
-        /// <summary>Says something on the island – or, with the island switched off, as a notification if it has one.</summary>
-        void Announce(Island.Act a)
-        {
-            if (islandOn) island.Start(a);
-            else if (a.Balloon != null) Notify(a.Balloon);
-        }
-
-        /// <summary>A setup hint: too long for the island, so it is a notification, and stays in the flyout's status card.</summary>
+        /// <summary>A setup hint: a notification that also stays in the flyout's status card.</summary>
         void Hint(string text)
         {
             notice = text;
             SwitchLog.Write("hint", "text", text);
             Notify(text);
-        }
-
-        void SetIsland(bool on)
-        {
-            islandOn = on;
-            WriteSetting("Island", on);
-            if (!on) island.Clear();
-        }
-
-        /// <summary>The screen Display Switch switches: the island's news is about that one.</summary>
-        Screen IslandScreen()
-        {
-            var hdr = res != null || owned.Count > 0 ? null : Hdr.Primary();
-            string gdi = res != null ? res.Gdi : owned.Count > 0 ? owned[0].Gdi : hdr != null && hdr.Gdi.Length > 0 ? hdr.Gdi : TargetGdi();
-            return Screen.AllScreens.FirstOrDefault(s => s.DeviceName == gdi) ?? Screen.PrimaryScreen;
         }
 
         /// <summary>Steam says Play was pressed: for a game from the list, the switch happens before the game even starts.</summary>
@@ -543,11 +492,9 @@ namespace HdrSwitch
             }
             SwitchLog.Write("steam-running", "appId", appId, "label", label, "exe", name, "hdrListed", games.Contains(name), "profiled", profiles.ContainsKey(name), SwitchLog.Then, "switching before the game starts");
             sdrTimer.Stop();
-            island.End("sdr");
             NoteLaunch(name, true);
             bool hdr = games.Contains(name) && SwitchOn(name);              // HDR first – see Track
             bool mode = profiles.ContainsKey(name) && ApplyResolution(name);
-            if (hdr || mode) AnnounceGame(name, hdr);
             if (hdr && res != null) CheckSoon(ModeKeeper.How.HdrVerify, 1500);
             steamTimeout.Stop();
             steamTimeout.Start();   // back to normal if the game doesn't show up within a minute
@@ -599,10 +546,6 @@ namespace HdrSwitch
                 if (ours) KeepMode();   // a game with only a resolution may still be running
             }
             if (running.Count == 0) notice = null;
-            // The countdown ends on what it counted down to, for a moment.
-            if (islandOn && (hdrBack || modeBack != null))
-                island.Start(new Island.Act { Id = "sdr", Text = hdrBack ? "SDR" : modeBack, Dot = Island.Mark.Off, Seconds = 1.5 });
-            else island.End("sdr");
             UpdateTray();
         }
 
@@ -940,11 +883,10 @@ namespace HdrSwitch
                     RestoreBrightness();
                     AllToSdr();
                     if (ours) KeepMode();
-                    Announce(new Island.Act { Id = "rec", Text = RecorderName(name) + " · SDR", Dot = Island.Mark.Off, Split = true, Bubble = Island.Mark.Critical, Seconds = 4,
-                        Balloon = "HDR is off while " + RecorderName(name) + " runs." });
+                    Notify("HDR is off while " + RecorderName(name) + " runs.");
                 }
             }
-            else if (HdrRunning() && SwitchOn()) Announce(new Island.Act { Id = "game", Text = "HDR on", Dot = Island.Mark.Hdr });
+            else if (HdrRunning()) SwitchOn();
             UpdateTray();
         }
 
@@ -976,20 +918,17 @@ namespace HdrSwitch
                 sdrTimer.Stop();
                 steamTimeout.Stop();
                 steamGame = steamLabel = null;
-                island.End("sdr");
                 RevertResolution();
                 RestoreStrayScaling();
                 RestoreBrightness();
                 AllToSdr();
-                Announce(new Island.Act { Id = "pause", Text = "Paused", Dot = Island.Mark.Paused, Seconds = 2,
-                    Balloon = "Paused: HDR and resolutions stay as they are until you resume (" + HotKey.Text + ")." });
+                Notify("Paused: HDR and resolutions stay as they are until you resume (" + HotKey.Text + ").");
             }
             else
             {
-                bool hdr = HdrRunning() && SwitchOn();
+                if (HdrRunning()) SwitchOn();
                 ReapplyProfiles();
-                Announce(new Island.Act { Id = "pause", Text = hdr ? "HDR on" : "Resumed", Dot = hdr ? Island.Mark.Hdr : Island.Mark.On, Seconds = 2,
-                    Balloon = "Resumed." });
+                Notify("Resumed.");
             }
             UpdateTray();
         }
@@ -1028,15 +967,13 @@ namespace HdrSwitch
                 k.SetValue(name, value, RegistryValueKind.DWord);
         }
 
-        static bool ReadSetting(string name) { return ReadSetting(name, false); }
-
-        /// <summary>A setting, or its default while it has never been changed.</summary>
-        static bool ReadSetting(string name, bool unset)
+        /// <summary>A setting; off while it has never been changed.</summary>
+        static bool ReadSetting(string name)
         {
             using (var k = Registry.CurrentUser.OpenSubKey(SettingsKey))
             {
                 object v = k == null ? null : k.GetValue(name);
-                return v is int ? (int)v != 0 : unset;
+                return v is int && (int)v != 0;
             }
         }
 
@@ -1524,7 +1461,6 @@ namespace HdrSwitch
                 : InOurMode() ? "still in our mode: nothing to do"
                 : "our mode's size and rate are still set, without its stretch, and no profiled game runs: nothing to do until the grace period ends");
             if (!ProfiledRunning()) RestoreStrayScaling();   // a deferred restore: maybe the desktop is back at its saved mode now
-            island.Relayout();   // the top-centre may have moved
             UpdateTray();
         }
 
@@ -2240,9 +2176,9 @@ namespace HdrSwitch
             if (added.Count > 0)
             {
                 string count = added.Count + " new game" + (added.Count == 1 ? "" : "s"), names = string.Join(", ", added.Select(f => f.Label).Take(3)) + (added.Count > 3 ? "…" : "");
-                Announce(new Island.Act { Id = "scan", Title = count + " found", Sub = names, Text = count + " found", Balloon = "Found " + count + ": " + names });
+                Notify("Found " + count + ": " + names);
             }
-            else if (announce) Announce(new Island.Act { Id = "scan", Text = "No new games", Balloon = "No new games found." });
+            else if (announce) Notify("No new games found.");
             flyout.Sync();
             Trim();
         }
@@ -2436,9 +2372,7 @@ namespace HdrSwitch
                 r.Handle.Dispose();
             }
             running.Clear();
-            islandOn = false;   // for this exit only: nothing is announced any more
             Settle();   // SDR and the saved mode, whatever is still running
-            island.Dispose();
             flyout.Dispose();
             tray.Visible = false;
             tray.Dispose();
@@ -3607,29 +3541,12 @@ namespace HdrSwitch
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-        // Motion and the island's layered window.
-        [StructLayout(LayoutKind.Sequential)] public struct BlendFunction { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
-        [StructLayout(LayoutKind.Sequential)]
-        public struct BitmapInfo   // BITMAPINFOHEADER: 32-bit needs no colour table after it
-        {
-            public int Size, Width, Height;
-            public short Planes, BitCount;
-            public int Compression, SizeImage, XPelsPerMeter, YPelsPerMeter, ClrUsed, ClrImportant;
-        }
+        // Motion and the flyout's scale.
         [DllImport("dwmapi.dll")] public static extern int DwmFlush();
         [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
         [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
         [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, out bool value, uint winIni);
-        [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref Point dst, ref Size size, IntPtr hdcSrc, ref Point src, int key, ref BlendFunction blend, int flags);
-        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
-        [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hwnd, int index, int value);
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(Point p, uint flags);
         [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
-        [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
-        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-        [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
-        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
-        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
     }
 }

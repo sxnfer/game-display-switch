@@ -4,8 +4,8 @@
 // below and leaves upwards; a number that counts down turns the other way, like a counter.
 //
 // This class only does the motion: where each character is, how visible, how far it is smeared along its way, and how
-// wide the whole text is right now (a pill around it can follow that). The drawing is the caller's, because the flyout
-// draws GDI text on an opaque card and the island GDI+ text (it has per-character alpha) on a layered window. Neither has a cheap blur, so the
+// wide the whole text is right now (a pill around it can follow that). The drawing is the caller's: the flyout
+// draws GDI text on an opaque card. That has no cheap blur, so the
 // motion blur is a second, fainter copy that trails a moving character.
 //
 // With Windows' "Animation effects" off it simply shows the new text (the springs snap, see Spring.To).

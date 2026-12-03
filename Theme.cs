@@ -1,5 +1,5 @@
-// What the island, the flyout and the tray icon share: fonts, corner shapes, colour arithmetic, the spinner, and the
-// tray icon's colours. The island and the flyout take theirs from Windows (Palette.cs). Amber means HDR everywhere.
+// What the flyout and the tray icon share: fonts, corner shapes, colour arithmetic, the spinner, and the
+// tray icon's colours. The flyout takes its colours from Windows (Palette.cs). Amber means HDR everywhere.
 
 using System;
 using System.Collections.Generic;
@@ -33,7 +33,7 @@ namespace HdrSwitch
         public sealed class Fonts : IDisposable
         {
             public readonly float K;
-            public readonly Font Body, Strong, Caption, Label, Title, Glyph, GlyphSmall, IslandTitle, IslandSub, IslandText;
+            public readonly Font Body, Strong, Caption, Label, Title, Glyph, GlyphSmall;
 
             public Fonts(float k)
             {
@@ -45,16 +45,13 @@ namespace HdrSwitch
                 Title = Px(DisplayFamily, 20);
                 Glyph = Px(IconFamily, 16);
                 GlyphSmall = Px(IconFamily, 13);
-                IslandTitle = Px(StrongFamily, 15);
-                IslandSub = Px(TextFamily, 12.5f);
-                IslandText = Px(StrongFamily, 13.5f);
             }
 
             Font Px(string family, float px) { return new Font(family, px * K, GraphicsUnit.Pixel); }
 
             public void Dispose()
             {
-                foreach (var f in new[] { Body, Strong, Caption, Label, Title, Glyph, GlyphSmall, IslandTitle, IslandSub, IslandText }) f.Dispose();
+                foreach (var f in new[] { Body, Strong, Caption, Label, Title, Glyph, GlyphSmall }) f.Dispose();
             }
         }
 

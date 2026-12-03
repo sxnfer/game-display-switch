@@ -1136,7 +1136,7 @@ namespace HdrSwitch
 
             /// <summary>
             /// The Settings tab, in two groups as Windows' Settings has them. Switching: the wait before switching back,
-            /// SDR while recording, the pause shortcut. App: start with Windows, the island, updates, the switch log. The
+            /// SDR while recording, the pause shortcut. App: start with Windows, updates, the switch log. The
             /// footer bar says where the files are, opens that folder, and exits.
             /// </summary>
             int BuildSettings(int W, int M, int y)
@@ -1184,13 +1184,11 @@ namespace HdrSwitch
 
                 Section("App", M, y, secH);
                 y += secH;
-                Group(new Rectangle(M, y, cw, 4 * rowCH), 4);
+                Group(new Rectangle(M, y, cw, 3 * rowCH), 3);
                 CardToggle(new Rectangle(M, y, cw, rowCH), "startup", "power", "Start with Windows", "Runs in the tray", IsStartupNow(), true, false,
                     () => { SetStartup(!IsStartup()); Rebuild(); }, false);
-                CardToggle(new Rectangle(M, y + rowCH, cw, rowCH), "island", "island", "Island", "A pill at the top of the screen", app.islandOn, false, false,
-                    () => { app.SetIsland(!app.islandOn); Rebuild(); }, false);
                 // Updates: the version running, and the button when there is a newer one.
-                var ur = new Rectangle(M, y + 2 * rowCH, cw, rowCH);
+                var ur = new Rectangle(M, y + rowCH, cw, rowCH);
                 string version = Updater.CurrentText;
                 int verW = TextRenderer.MeasureText(version, fonts.Caption, Size.Empty, TfMeasure).Width + S(2);
                 bool hasUpdate = app.update != null;
@@ -1206,7 +1204,7 @@ namespace HdrSwitch
                 if (hasUpdate) UpdateButton(new Rectangle(ur.Right - S(12) - btnW, ur.Y + (rowCH - S(32)) / 2, btnW, S(32)), P.CardSolid);
                 // The switch log: every HDR, resolution and scaling decision, one line each (SwitchLog.cs). Open shows it
                 // in the editor Windows opens .log files with.
-                var lr = new Rectangle(M, y + 3 * rowCH, cw, rowCH);
+                var lr = new Rectangle(M, y + 2 * rowCH, cw, rowCH);
                 int logW = TextRenderer.MeasureText("Open", fonts.Body, Size.Empty, TfMeasure).Width + S(24);
                 string logDesc = logEmpty ? "Empty so far: nothing has been switched yet" : "What Display Switch did, line by line";
                 items.Add(new Item { Rect = lr, Key = "switchlog", Role = AccessibleRole.StaticText, Name = "Switch log", Tip = logDesc,
@@ -1218,7 +1216,7 @@ namespace HdrSwitch
                     if (logEmpty) Rebuild();
                     else Dismiss(true);   // at once: the editor is about to come to the front
                 }, Paint = (g, rc, lk) => StandardButton(g, rc, lk, P.CardSolid, null, "Open") });
-                y += 4 * rowCH;
+                y += 3 * rowCH;
                 int content = y - top + S(4);
 
                 // The footer bar: where the files are, open that folder, exit.
@@ -1481,12 +1479,11 @@ namespace HdrSwitch
 
             /// <summary>
             /// A 16 px line icon, centred in box, drawn like Segoe Fluent's (and the mockup's): the five layers (hdr,
-            /// bright, area, stretch, scaling) and the settings (clock, rec, pause, power, island, update, log). Drawn rather
+            /// bright, area, stretch, scaling) and the settings (clock, rec, pause, power, update, log). Drawn rather
             /// than taken from the icon font, which has no symbol for most of them.
             /// </summary>
             void LineIcon(Graphics g, string key, Rectangle box, Color c)
             {
-                if (key == "island") { IslandIcon(g, box, c); return; }
                 float u = S(16) / 16f, ox = box.X + (box.Width - S(16)) / 2f, oy = box.Y + (box.Height - S(16)) / 2f;
                 Func<float, float, PointF> P_ = (px, py) => new PointF(ox + px * u, oy + py * u);
                 Func<float, float, float, float, RectangleF> R = (x, y, w, h) => new RectangleF(ox + x * u, oy + y * u, w * u, h * u);
@@ -1571,17 +1568,6 @@ namespace HdrSwitch
                             g.DrawLines(pen, new[] { P_(3.5f, 8.5f), P_(6.5f, 11.5f), P_(12.5f, 4.5f) });
                             break;
                     }
-                }
-            }
-
-            /// <summary>The island's symbol, which the icon font hasn't got: a screen with a small pill at its top.</summary>
-            void IslandIcon(Graphics g, Rectangle r, Color c)
-            {
-                float u = S(16) / 16f, x = r.X + (r.Width - S(16)) / 2f, y = r.Y + (r.Height - S(16)) / 2f;
-                using (var pen = new Pen(c, Math.Max(1f, u)))
-                {
-                    using (var p = Theme.Round(new RectangleF(x + 1.5f * u, y + 2.5f * u, 13 * u, 11 * u), 1.5f * u)) g.DrawPath(pen, p);
-                    using (var p = Theme.Round(new RectangleF(x + 5 * u, y + 4.5f * u, 6 * u, 2.5f * u), 1.25f * u)) g.DrawPath(pen, p);
                 }
             }
 
@@ -2032,7 +2018,6 @@ namespace HdrSwitch
             string notice = arg("--notice", null);
             if (notice != null) app.notice = notice;
             app.update = args.Contains("--no-update") ? null : new Updater.Release { Version = new Version(1, 9, 0) };
-            app.islandOn = true;
             app.sdrWhileRecording = false;
             app.sdrDelay = 3;
             string state = arg("--state", "running");

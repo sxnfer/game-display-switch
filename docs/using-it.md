@@ -42,12 +42,10 @@ Click the icon (left or right button) and a small panel slides in by the taskbar
 | | |
 |---|---|
 | **Switching** | **Switch back after**: how long it waits after the last game closes before SDR (and the saved resolution) come back, 3 s, 10 s, 30 s or 60 s. A longer wait helps with launchers that close the game and start it again. **SDR while recording**, the same switch as on Live. **Pause shortcut**: Ctrl + Alt + H (it says so if another program has taken it). |
-| **App** | **Start with Windows** and **Island** (see below), each with a switch that says **On** or **Off**, and **Updates** with the version you have (and the **Update** button when there is a new one). **Switch log**: what Display Switch did, line by line; **Open** shows it in Notepad (or whatever opens `.log` files on your PC), and the row says so if nothing has been written yet. |
+| **App** | **Start with Windows**, with a switch that says **On** or **Off**, and **Updates** with the version you have (and the **Update** button when there is a new one). **Switch log**: what Display Switch did, line by line; **Open** shows it in Notepad (or whatever opens `.log` files on your PC), and the row says so if nothing has been written yet. |
 | **Bottom bar** | Where the files are (`%AppData%\HdrSwitch`), **Open folder** to see them in Explorer, and **Exit**, which quits. |
 
 The flyout looks like Windows 11's own flyouts: solid, light or dark as Windows is set (**Settings › Personalisation › Colours › Choose your mode**, the Windows mode), with your **accent colour** for switches that are on, the chosen wait and the update button. Change the mode or the accent colour and an open flyout follows at once. With a **contrast theme** (high contrast) on, it uses that theme's colours, with thicker outlines. On Windows 11 its corners are rounded and Windows draws its border and shadow; on Windows 10 it has square corners, a shadow and a thin border.
-
-The island looks like the flyout: solid, in the Windows mode, with a thin outline and a soft shadow. Its dot says what happened: **amber** for HDR (and `HDR on` is tinted amber too), your **accent colour** for a competitive resolution, an update or other news, grey for SDR, the caution colour (yellow, or dark amber in light mode) for `Paused`, and **red** for a recording app or a failed update. With a contrast theme on it uses that theme's colours with a thicker outline, and the words say whether HDR is on. Change the mode, the accent colour or the contrast theme and an island on screen follows at once.
 
 Click anywhere else to close it. It stays on the monitor it opened on, and shows fewer than five rows of the games list (which then scrolls) when the whole panel wouldn't fit above the taskbar at a high display scale; Live and Settings scroll the same way when they don't fit. It works from the keyboard too: **Tab** or the arrow keys move between controls (a ring shows where you are), **Enter** or **Space** presses one, **Ctrl+Tab** and **Ctrl+Shift+Tab** go to the next or previous tab from anywhere (as do **Left** and **Right** on a tab), **Backspace** or **Esc** goes back from a game's page, a list opened from it or the programs to add – to the row or card you came from, scrolled where you left it – and **Esc** anywhere else closes it (in the library it clears the search first). In the library **Up** and **Down** go from game to game, **Enter** or **Right** opens a game's page and **Space** flips its HDR switch (**Tab** also stops on each switch). On the SDR brightness slider **Left** and **Right** move it by 1, **Page Up** and **Page Down** by 10, **Home** and **End** to 0 and 100. Each tab keeps its place while the flyout is open. Once the mouse has moved the ring is hidden, and the first Enter or Space only shows it again; holding a key down presses once. Screen readers such as Narrator and NVDA read each control's name and state, the tabs as page tabs with the chosen one selected, each game with what it changes (its HDR switch is a check box of its own), the search box's text, the slider's level and whether the SDR brightness card is open, and hear a switch flip, a label change and each step of an update. The icon is amber while HDR is on and grey in SDR. Amber always means HDR: in the flyout it marks only HDR, and the accent colour marks everything else that is on.
 
@@ -65,25 +63,11 @@ Click anywhere else to close it. It stays on the monitor it opened on, and shows
 
 If you report a problem, the lines from the game's start to its exit are what tells us why.
 
-## The island
+## Notifications
 
-When something happens, a small pill drops in at the top-centre of the screen and leaves again after a few seconds:
+Display Switch says what it did in ordinary Windows notifications: `Paused…` and `Resumed.` when you pause with Ctrl+Alt+H or the flyout, `HDR is off while OBS Studio runs.` when **SDR while recording** takes HDR off, a new version, a finished or failed update, and the games a scan found. A game starting or closing is not announced: the tray icon and the flyout's **Live** tab show it. Setup hints (a resolution that has to be created in NVIDIA Control Panel, say) are notifications too, and stay at the top of the flyout's **Live** tab.
 
-| | |
-|---|---|
-| **A game starts** | The game's name with `HDR on`, and its competitive resolution if it has one. It then shrinks to a dot and `HDR on`. |
-| **A game closes** | `SDR in 3s` (or the wait you chose), counting down, then `SDR`. Starting a game again in that time cancels it. |
-| **Pause** | `Paused` when you pause with Ctrl+Alt+H or the flyout, and `HDR on` or `Resumed` when you resume. |
-| **Recording** | `OBS Studio · SDR` with a red dot beside it, when **SDR while recording** takes HDR off. |
-| **Updates and scans** | A new version, a finished update, the games a scan found. |
-
-It never takes focus and has no taskbar or Alt+Tab entry. It doesn't show over a game in exclusive fullscreen, over any other fullscreen window, or in presentation mode: it waits up to 10 seconds for the screen to be free, and what still matters then arrives as an ordinary Windows notification. While a game runs, clicks go straight through it; otherwise resting the mouse on it keeps it there and a click opens the flyout. Longer setup hints (a resolution that has to be created in NVIDIA Control Panel, say) are always ordinary notifications, and stay at the top of the flyout's **Live** tab.
-
-Text that changes while you watch rolls to its new value one character at a time: the countdown, the status card, a setting's **On** and **Off**, the number of games that are on. Only what changed moves, so `SDR in 3s` → `SDR in 2s` turns just the digit.
-
-Turn it off with the **Island** switch in the flyout's **Settings**; everything it would have said then comes as a notification, as in earlier versions. Movement follows the Windows setting **Accessibility › Visual effects › Animation effects**: with that off, the island and the flyout appear and change without animation. `HdrSwitch.exe --island-demo` shows every state in turn without switching anything, also next to a running copy.
-
-The island's shapes and motion are inspired by Apple's Dynamic Island and by the open-source React project islandcn (MIT); no code is taken from it.
+In the flyout, text that changes while you watch rolls to its new value one character at a time: the countdown, the status card, a setting's **On** and **Off**, the number of games that are on. Only what changed moves, so `back to SDR in 3s` → `back to SDR in 2s` turns just the digit. Movement follows the Windows setting **Accessibility › Visual effects › Animation effects**: with that off, the flyout appears and changes without animation.
 
 ## Updates
 

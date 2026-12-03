@@ -6,9 +6,6 @@
 //
 // GDI text (TextRenderer, for ClearType) has no alpha: a translucent text colour comes out at full strength. So text is
 // drawn in the opaque colour the translucent one makes over what it sits on (Over), worked out once per surface.
-//
-// The island (Island.cs) is drawn in the same colours: the flyout's surface and stroke, its text, the accent for what
-// is on, amber for HDR.
 
 using System;
 using System.Drawing;
@@ -73,7 +70,7 @@ namespace HdrSwitch
         }
 
         /// <summary>
-        /// The render harnesses' made-up Windows (--render-flyout, --render-island): "dark", "light" or "hc" (a contrast
+        /// The render harness's made-up Windows (--render-flyout): "dark", "light" or "hc" (a contrast
         /// theme like Windows' "Night sky"), with the default accent.
         /// </summary>
         internal static Palette Sample(string theme)

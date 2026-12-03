@@ -86,7 +86,7 @@ namespace HdrSwitch.Tests
             s.To(1);
             double peak = 0;
             for (int i = 0; i < 600 && s.Step(1 / 240.0); i++) peak = Math.Max(peak, s.Value);
-            Run.True(peak > 1 && peak < 1.1, "the island's shape overshoots a little (got " + peak + ")");
+            Run.True(peak > 1 && peak < 1.1, "a shape overshoots a little (got " + peak + ")");
         }
 
         static RollText Roller()

@@ -9,7 +9,7 @@
 //     mode is put back on the old screen and set on the new one. At most Moves times per start of the game.
 //   - How often the process list is looked at (ScanInterval): four times a second while a game is on the lists and
 //     none is running, so a game not started through Steam is caught sooner; once a second otherwise. Everything else
-//     the scan does (windows, the mode, the island) stays once a second (ChoresDue).
+//     the scan does (windows, the mode) stays once a second (ChoresDue).
 //   - How old a process is when it is found (AgeMs): its start time if Windows gives it; else the time since the last
 //     look that didn't have it (games that run elevated or behind anti-cheat can't be opened); else unknown.
 //   - Whether to say "restart the game" (Late): the switch came more than LateMs after the game started, or nobody
@@ -226,7 +226,6 @@ namespace HdrSwitch
                 FollowGameScreens();
                 RetrySdr();
                 ScanMode();
-                island.Poll();
                 if (updateExe != null) FinishUpdate();
             }
             SetScanRate();
@@ -375,7 +374,6 @@ namespace HdrSwitch
             bool applied = ApplyResolution(game);   // the window's screen is the remembered one by now: that is where it goes
             SwitchLog.Write("mode-follow", "game", game, "from", held, "to", gdi, "ours", OursText(res), SwitchLog.Then,
                 applied ? "moved" : res != null ? "not switched there (see the apply line above)" : "NOT set on the new screen (see the apply line above): no competitive resolution is active");
-            if (applied && res != null) AnnounceGame(game, false);
             UpdateTray();
         }
     }
