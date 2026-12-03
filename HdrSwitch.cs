@@ -18,7 +18,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -943,13 +942,6 @@ namespace HdrSwitch
             if (counting) { sdrTimer.Start(); grace.Restart(); }   // the countdown starts again at the new length
         }
 
-        /// <summary>The next of the delays the flyout offers, round and round.</summary>
-        internal static int NextDelay(int seconds)
-        {
-            foreach (int d in DelayChoices) if (d > seconds) return d;
-            return DelayChoices[0];
-        }
-
         internal static int ValidDelay(int seconds) { return Math.Max(1, Math.Min(600, seconds)); }
 
         static int ReadInt(string name, int unset)
@@ -1050,12 +1042,6 @@ namespace HdrSwitch
         static string TargetGdi()
         {
             return Screen.PrimaryScreen.DeviceName;
-        }
-
-        /// <summary>"2368 × 1332", or "2368 × 1332 @ 240 Hz" when the profile names a rate.</summary>
-        static string ProfileText(Resolution.Mode p)
-        {
-            return p.Hz > 0 ? p.Text + " @ " + p.Hz + " Hz" : p.Text;
         }
 
         string ResHint(string name)

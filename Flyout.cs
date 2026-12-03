@@ -1961,7 +1961,7 @@ namespace HdrSwitch
         /// <summary>
         /// HdrSwitch.exe --render-flyout out.png [--theme dark|light|hc] [--tab live|games|settings]
         /// [--state running|stretch|grace|recording|paused|idle] [--view games|add|game|res|stretch] [--game exe]
-        /// [--search text] [--expand brightness|area] [--notice text] [--no-nvidia] [--scale 1.5] [--focus key]
+        /// [--search text] [--expand brightness] [--notice text] [--no-nvidia] [--scale 1.5] [--focus key]
         /// [--hover key] [--win10] [--no-update]: draws the flyout over made-up state into a PNG and exits, so its look
         /// can be checked without Windows (under Mono, say). Never part of a normal run. The states: running –
         /// Counter-Strike 2 with HDR, SDR brightness 40, a competitive area and No scaling; stretch – VALORANT

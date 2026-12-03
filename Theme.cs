@@ -16,7 +16,6 @@ namespace HdrSwitch
         public static readonly Color Amber = Color.FromArgb(255, 170, 0);
         public static readonly Color Grey = Color.FromArgb(142, 142, 147);
 
-        public static readonly bool Win11 = Environment.OSVersion.Version.Build >= 22000;
         public static readonly string TextFamily, StrongFamily, DisplayFamily, IconFamily;
 
         static Theme()
@@ -118,14 +117,6 @@ namespace HdrSwitch
             if (c.A == 0 || r.Width <= 0 || r.Height <= 0) return;
             using (var p = Round(r, radius))
             using (var b = new SolidBrush(c)) g.FillPath(b, p);
-        }
-
-        /// <summary>A one-pixel line just inside the shape.</summary>
-        public static void Stroke(Graphics g, RectangleF r, float radius, Color c)
-        {
-            if (c.A == 0 || r.Width <= 1 || r.Height <= 1) return;
-            using (var p = Round(RectangleF.Inflate(r, -0.5f, -0.5f), Math.Max(0, radius - 0.5f)))
-            using (var pen = new Pen(c)) g.DrawPath(pen, p);
         }
 
         public static void Dot(Graphics g, float cx, float cy, float d, Color c)

@@ -2,9 +2,7 @@
 // a game's page (its five cards, which of them can be changed, the setup hint), the to-scale picture of a competitive
 // area and the SDR brightness slider's levels.
 
-using System;
 using System.Collections.Generic;
-using System.Drawing;
 
 namespace HdrSwitch.Tests
 {

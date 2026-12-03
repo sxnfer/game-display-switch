@@ -2,7 +2,6 @@
 // the rate isn't there (and what the user is told), the notices said once per start of a game, how setting NVIDIA's
 // No scaling went, what to do with the setting to put back – and where a stretch is aimed (Resolution.AimAtNative).
 
-using System;
 using System.Collections.Generic;
 using System.Linq;
 

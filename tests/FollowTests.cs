@@ -2,10 +2,6 @@
 // how often the process list is looked at, how old a process is when its start time can't be read, when "restart
 // the game" is said, which game ends Steam's pre-launch wait, and the budget for HDR switches Windows refuses.
 
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
 namespace HdrSwitch.Tests
 {
     static partial class Checks
