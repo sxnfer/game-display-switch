@@ -18,7 +18,7 @@ Your game list lives in `%AppData%\HdrSwitch\games.txt` (one exe per line; a `-`
 
 Run `build.cmd` (or `build.cmd 1.2.0` for a versioned build). It uses the C# compiler that ships with Windows (.NET Framework 4.8).
 
-`test.cmd` builds and runs the checks in `tests\` (parsing, the updater, rolling text, springs). GitHub runs both on every push, and a release is only published if the checks pass.
+`test.cmd` builds and runs the checks in `tests\` (parsing, the updater, rolling text, springs). The `Prop*` checks are property checks: each is a bug that was fixed, written as the rule its fix established and tried on 200 made-up inputs (`tests\Property.cs`; `set DS_PROP_CASES=5000` tries more, `set DS_PROP_SEED=7` tries others). GitHub runs both on every push, and a release is only published if the checks pass.
 
 ## Publishing a new version
 
