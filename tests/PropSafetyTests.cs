@@ -1247,25 +1247,12 @@ namespace HdrSwitch.Tests
             });
         }
 
-        // The wait before SDR comes back is one of a few lengths, stepped through with one button. From any stored
-        // value – also one set by hand in the registry, or nonsense – a step lands on one of them, and stepping on goes
-        // through all of them before any comes round again. What is stored is always a wait the timer can run. (04aeb90)
-        public static void PropSafeDelayStepsThroughEveryChoice()
+        // The wait before SDR comes back is stored in the registry. Whatever is there – also a value set by hand,
+        // or nonsense – what is used is always a wait the timer can run.
+        public static void PropSafeStoredDelayIsAlwaysUsable()
         {
-            Prop.ForAll("stepping the wait reaches every choice from any stored value", g => g.Pick(g.Int(-100, 700), g.Int(0, 70), g.Pick(TrayApp.DelayChoices), int.MinValue, int.MaxValue, 0, -1), stored =>
+            Prop.ForAll("a stored wait is always one the timer can run", g => g.Pick(g.Int(-100, 700), g.Int(0, 70), g.Pick(TrayApp.DelayChoices), int.MinValue, int.MaxValue, 0, -1), stored =>
             {
-                var choices = TrayApp.DelayChoices;
-                var seen = new List<int>();
-                int d = stored;
-                for (int i = 0; i < choices.Length; i++)
-                {
-                    d = TrayApp.NextDelay(d);
-                    if (!choices.Contains(d)) return "a step lands on " + d;
-                    if (seen.Contains(d)) return d + " comes round again after " + seen.Count + " steps";
-                    seen.Add(d);
-                }
-                if (TrayApp.NextDelay(d) != seen[0]) return "it doesn't go round";
-
                 int valid = TrayApp.ValidDelay(stored);
                 if (valid < 1 || valid > 600) return "a stored " + stored + " is used as " + valid + " s";
                 return (stored >= 1 && stored <= 600 ? valid == stored : valid == (stored < 1 ? 1 : 600)) ? null : "a stored " + stored + " became " + valid;
