@@ -1,5 +1,5 @@
-// What the island, the flyout and the tray icon share: fonts, corner shapes, colour arithmetic, the spinner, and the
-// tray icon's colours. The island and the flyout take theirs from Windows (Palette.cs). Amber means HDR everywhere.
+// What the flyout and the tray icon share: fonts, corner shapes, colour arithmetic, the spinner, and the
+// tray icon's colours. The flyout takes its colours from Windows (Palette.cs). Amber means HDR everywhere.
 
 using System;
 using System.Collections.Generic;
@@ -16,7 +16,6 @@ namespace HdrSwitch
         public static readonly Color Amber = Color.FromArgb(255, 170, 0);
         public static readonly Color Grey = Color.FromArgb(142, 142, 147);
 
-        public static readonly bool Win11 = Environment.OSVersion.Version.Build >= 22000;
         public static readonly string TextFamily, StrongFamily, DisplayFamily, IconFamily;
 
         static Theme()
@@ -33,7 +32,7 @@ namespace HdrSwitch
         public sealed class Fonts : IDisposable
         {
             public readonly float K;
-            public readonly Font Body, Strong, Caption, Label, Title, Glyph, GlyphSmall, IslandTitle, IslandSub, IslandText;
+            public readonly Font Body, Strong, Caption, Label, Title, Glyph, GlyphSmall;
 
             public Fonts(float k)
             {
@@ -45,16 +44,13 @@ namespace HdrSwitch
                 Title = Px(DisplayFamily, 20);
                 Glyph = Px(IconFamily, 16);
                 GlyphSmall = Px(IconFamily, 13);
-                IslandTitle = Px(StrongFamily, 15);
-                IslandSub = Px(TextFamily, 12.5f);
-                IslandText = Px(StrongFamily, 13.5f);
             }
 
             Font Px(string family, float px) { return new Font(family, px * K, GraphicsUnit.Pixel); }
 
             public void Dispose()
             {
-                foreach (var f in new[] { Body, Strong, Caption, Label, Title, Glyph, GlyphSmall, IslandTitle, IslandSub, IslandText }) f.Dispose();
+                foreach (var f in new[] { Body, Strong, Caption, Label, Title, Glyph, GlyphSmall }) f.Dispose();
             }
         }
 
@@ -121,14 +117,6 @@ namespace HdrSwitch
             if (c.A == 0 || r.Width <= 0 || r.Height <= 0) return;
             using (var p = Round(r, radius))
             using (var b = new SolidBrush(c)) g.FillPath(b, p);
-        }
-
-        /// <summary>A one-pixel line just inside the shape.</summary>
-        public static void Stroke(Graphics g, RectangleF r, float radius, Color c)
-        {
-            if (c.A == 0 || r.Width <= 1 || r.Height <= 1) return;
-            using (var p = Round(RectangleF.Inflate(r, -0.5f, -0.5f), Math.Max(0, radius - 0.5f)))
-            using (var pen = new Pen(c)) g.DrawPath(pen, p);
         }
 
         public static void Dot(Graphics g, float cx, float cy, float d, Color c)

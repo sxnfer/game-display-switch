@@ -3,8 +3,6 @@
 // lines that are no such note, and an empty file. Also the rule that a brightness slider moved by hand mid-game wins,
 // and the size of the struct the display's stable Id is read with.
 
-using System;
-using System.Collections.Generic;
 using System.Linq;
 
 namespace HdrSwitch.Tests

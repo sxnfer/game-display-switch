@@ -1,5 +1,5 @@
-// Motion for the island and the flyout: damped springs instead of fixed-length eases, so a target that changes
-// half-way (a hover that leaves, an island that grows again) just bends the movement instead of restarting it.
+// Motion for the flyout: damped springs instead of fixed-length eases, so a target that changes
+// half-way (a hover that leaves, a card that grows again) just bends the movement instead of restarting it.
 //
 // The driver steps once per composed frame: a background thread waits in DwmFlush – which returns at the compositor's
 // next frame – and posts one step to the UI thread. It only lives while something moves; with every spring at rest
@@ -63,7 +63,7 @@ namespace HdrSwitch
     static class Motion
     {
         // The feel, in one place. Damping 2·√stiffness is critical: as fast as it goes without overshoot.
-        /// <summary>The island's shape: a little bounce (damping ratio 0.68, ~5 % overshoot, ~0.36 s).</summary>
+        /// <summary>A shape that changes size (a card, a button, a character's width): a little bounce (damping ratio 0.68, ~5 % overshoot, ~0.36 s).</summary>
         public static Spring Shape(double v, double rest) { return new Spring(260, 22, v, rest); }
         /// <summary>Opacity, 0…1 (~0.25 s).</summary>
         public static Spring Fade(double v) { return new Spring(300, 35, v, 0.004); }
