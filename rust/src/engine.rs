@@ -1,7 +1,9 @@
 //! The switch itself: a game from the list starts and HDR goes on; the last one closes and, after the wait, HDR
 //! goes back to SDR. Only HDR this app turned on is turned off, also after the app was killed mid-game (hdr.state),
 //! and nothing switches while the app is paused. A Steam game gets its HDR earlier still, the moment Play is pressed
-//! (steam.rs says when that is), and keeps it for up to a minute while its process is yet to appear.
+//! (steam.rs says when that is), and keeps it for up to a minute while its process is yet to appear. With "SDR
+//! while recording" on, a recording app that runs (recording.rs) holds HDR off: HDR this app turned on goes back at
+//! once, nothing switches it on meanwhile, and a game that still runs gets it back when the recorder closes.
 //!
 //! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
 //! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
@@ -16,10 +18,10 @@ use std::time::Instant;
 
 use crate::contract::{self, AppInfo, Command, Host, Live, Settings, Snapshot};
 use crate::discover::{self, Found, Roots};
-use crate::games::{ignore_case, Games};
+use crate::games::{self, ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
 use crate::switchlog::{kv, then};
-use crate::{scan, steam, tray, App, VERSION};
+use crate::{recording, scan, steam, tray, App, VERSION};
 
 // The timers, which tick at the tray icon's window.
 /// The look at the process list: four times a second while no game runs, else once.
@@ -152,6 +154,12 @@ pub struct Engine {
     sync_due: bool,
     /// The game scan under way, and whether its result is announced even when it found nothing new.
     scanning: Option<(JoinHandle<Vec<Found>>, bool)>,
+    /// "SDR while recording" is on.
+    sdr_while_recording: bool,
+    /// The recording apps, the built-in ones and recorders.txt: exe → the name shown ("" for none).
+    recorders: HashMap<String, String>,
+    /// The recording app that runs, while "SDR while recording" is on: it holds HDR off.
+    recorder: Option<String>,
 }
 
 thread_local! {
@@ -206,14 +214,15 @@ fn programs() -> Vec<String> {
 }
 
 /// For the end-to-end tests, and only in a test run: a command as the flyout will send it (1: pause or resume, 2:
-/// the wait in seconds, 3: scan for games; anything else: none), and then everything the flyout would be given,
-/// written to snapshot.txt in the data folder.
+/// the wait in seconds, 3: scan for games, 4: SDR while recording on or off; anything else: none), and then
+/// everything the flyout would be given, written to snapshot.txt in the data folder.
 pub fn test_command(app: &App, what: usize, value: isize) {
     let host = host();
     match what {
         1 => (host.send)(Command::SetPaused(value != 0)),
         2 => (host.send)(Command::SetDelay(value as i32)),
         3 => (host.send)(Command::ScanForGames),
+        4 => (host.send)(Command::SetSdrWhileRecording(value != 0)),
         _ => {}
     }
     let text = format!("{:#?}\r\nprograms: {:?}\r\n", (host.snapshot)(), (host.programs)());
@@ -317,9 +326,13 @@ impl Engine {
             prelaunched: None,
             sync_due: false,
             scanning: None,
+            sdr_while_recording: app.data.read_int("SdrWhileRecording").is_some_and(|on| on != 0), // off until changed
+            recorders: recording::parse(&[]),
+            recorder: None,
         };
         let first_run = !app.data.dir.join("games.txt").exists();
         engine.load_list();
+        engine.load_recorders();
         // A reader of the log takes this line as "the app is up". The pairs about resolutions come with them.
         app.log.write(
             "start",
@@ -388,6 +401,7 @@ impl Engine {
             RELOAD => {
                 tray::kill_timer(RELOAD);
                 self.load_list();
+                self.load_recorders();
                 self.forget_removed();
                 self.rescan();
             }
@@ -453,7 +467,7 @@ impl Engine {
             Command::SetGameHdr { exe, on } => self.set_game_hdr(&exe, on),
             Command::Exit => {} // never comes here: see the free `send`
             Command::ScanForGames => self.scan_in_background(true),
-            Command::SetSdrWhileRecording(_) => {}                     // slice 5, recording
+            Command::SetSdrWhileRecording(on) => self.set_sdr_while_recording(on),
             Command::SetArea { .. } | Command::SetStretch { .. } => {} // slice 6, resolutions
             Command::SetBrightness { .. } => {}                        // slice 7, brightness
             Command::SetStartWithWindows(_) => {}                      // the join slice, with the Settings tab
@@ -777,7 +791,7 @@ impl Engine {
     // The C# app guards this against a look further up the stack; `with` already keeps a second piece of work out.
     fn rescan(&mut self) {
         let unwaitable = self.running.iter().any(|r| r.watch.is_none());
-        if self.listed.is_empty() && !unwaitable {
+        if self.listed.is_empty() && !unwaitable && !self.sdr_while_recording {
             self.absent_at.clear(); // not looking: whatever is found when it starts again was there for an unknown time
             self.last_scan_at = -1;
             return;
@@ -785,6 +799,8 @@ impl Engine {
         let (now, last) = (self.now_ms(), self.last_scan_at);
         self.procs.snapshot();
         let list = std::mem::take(&mut self.procs.list); // handed back below: `track` needs the whole engine
+        let recorder = list.iter().map(|p| &*p.1).find(|name| self.recorders.contains_key(*name));
+        self.set_recorder(recorder.filter(|_| self.sdr_while_recording)); // first, so a game found in this look sees it
         for (pid, name) in &list {
             self.absent_at.entry(*pid).or_insert(last); // new since the last look (-1: this is the first)
             if self.listed.contains(&**name) && !self.running.iter().any(|r| r.pid == *pid) {
@@ -833,8 +849,12 @@ impl Engine {
     /// True if HDR was switched on just now: on the screen the game was on last time, or the main one. No game:
     /// the first running one from the list.
     fn switch_on(&mut self, game: Option<&str>) -> bool {
-        if self.paused {
-            self.log("hdr-on", &[kv("game", game), then("skipped (paused)")]);
+        if self.recorder.is_some() || self.paused {
+            let why = match &self.recorder {
+                Some(recorder) => format!("skipped (held by recorder {recorder})"),
+                None => "skipped (paused)".to_string(),
+            };
+            self.log("hdr-on", &[kv("game", game), then(&why)]);
             return false;
         }
         let first = self
@@ -948,7 +968,7 @@ impl Engine {
         if self.owned.is_empty() || !self.tries.any_left("off|") {
             return;
         }
-        let wanted = !self.paused && (self.hdr_running() || self.grace.is_some() || self.steam.is_some());
+        let wanted = !self.paused && self.recorder.is_none() && (self.hdr_running() || self.grace.is_some() || self.steam.is_some());
         if wanted {
             return;
         }
@@ -980,7 +1000,7 @@ impl Engine {
                 on.push(screen);
             }
         }
-        if !self.paused && !hdr_games.is_empty() {
+        if !self.paused && self.recorder.is_none() && !hdr_games.is_empty() {
             self.follow_hdr_screens(&hdr_games, &on);
         }
     }
@@ -1107,6 +1127,66 @@ impl Engine {
             tray::notify("Resumed.");
         }
         self.update_tray();
+    }
+
+    // ---- SDR while recording ----
+
+    /// A recording app started (its exe) or closed (None). While it runs, HDR this app turned on goes back to SDR,
+    /// so a recording keeps its colours; once it closes, a game that is still running gets its HDR back. HDR turned
+    /// on elsewhere is left alone, as always.
+    fn set_recorder(&mut self, exe: Option<&str>) {
+        if exe == self.recorder.as_deref() {
+            return;
+        }
+        self.recorder = exe.map(str::to_string);
+        let (owned, hdr_running) = (self.owned.len(), self.hdr_running());
+        let outcome = match exe {
+            None => "closed: HDR may come back for a running game",
+            Some(_) if owned > 0 => "running: HDR this app switched goes off and is held off",
+            Some(_) => "running: HDR is held off",
+        };
+        self.log(
+            "recorder",
+            &[kv("exe", exe), kv("hdrOwned", owned), kv("hdrRunning", hdr_running), then(outcome)],
+        );
+        match exe {
+            // With the resolutions and brightness: the SDR brightness goes back first, and a competitive mode of
+            // this app's is kept, as at a settle.
+            Some(exe) if owned > 0 => {
+                self.all_to_sdr(false);
+                tray::notify(&format!("HDR is off while {} runs.", recording::shown_name(&self.recorders, exe)));
+            }
+            None if hdr_running => {
+                self.switch_on(None);
+            }
+            _ => {}
+        }
+        self.update_tray();
+    }
+
+    fn set_sdr_while_recording(&mut self, on: bool) {
+        self.sdr_while_recording = on;
+        self.app.data.write_int("SdrWhileRecording", i32::from(on));
+        if on {
+            self.rescan();
+        } else {
+            self.set_recorder(None);
+        }
+    }
+
+    /// recorders.txt, written first if it isn't there. A file that can't be read just now leaves the list as it was.
+    fn load_recorders(&mut self) {
+        let file = self.app.data.dir.join("recorders.txt");
+        if !file.is_file() {
+            self.app.guard.save_lines(&file, &recording::header());
+        }
+        let Some(lines) = games::read_list(&file, &self.app.guard) else {
+            return;
+        };
+        self.recorders = recording::parse(&lines);
+        if self.recorder.as_ref().is_some_and(|exe| !self.recorders.contains_key(exe)) {
+            self.set_recorder(None); // taken off the list
+        }
     }
 
     fn set_delay(&mut self, seconds: i32) {
@@ -1251,6 +1331,8 @@ impl Engine {
         }
         if !displays.iter().any(|d| d.supported) {
             "No HDR display".to_string()
+        } else if let Some(recorder) = self.recorder.as_deref().filter(|_| !displays.iter().any(|d| d.on)) {
+            format!("SDR – {} running", recording::shown_name(&self.recorders, recorder))
         } else if !hdr_games.is_empty() {
             format!("HDR on – {}", hdr_games.join(", "))
         } else if displays.iter().any(|d| d.on) {
@@ -1376,6 +1458,7 @@ impl Engine {
             },
             settings: Settings {
                 delay_secs: self.delay,
+                sdr_while_recording: self.sdr_while_recording,
                 ..Default::default()
             },
             live: Live {
@@ -1386,6 +1469,7 @@ impl Engine {
                 game: game.cloned(),
                 screen: self.owned.first().and_then(name_of),
                 grace_left_ms: self.grace.map(left),
+                recorder: self.recorder.as_deref().map(|exe| recording::shown_name(&self.recorders, exe)),
                 ..Default::default()
             },
             games: games.collect(),
@@ -2650,7 +2734,6 @@ mod runs {
         // What later slices do is accepted, and does nothing yet.
         let before = e.snapshot();
         for command in [
-            Command::SetSdrWhileRecording(true),
             Command::SetStartWithWindows(true),
             Command::InstallUpdate,
             Command::SetBrightness {
@@ -3438,5 +3521,535 @@ mod runs {
             (rig.hdr(), rig.state()),
             "SDR again with no game ever having run"
         );
+    }
+
+    // ---- SDR while recording ----
+
+    const OBS: (u32, &str, f64, Option<&str>) = (50, "obs64.exe", 60.0, None);
+    const GAME: (u32, &str, f64, Option<&str>) = (4120, "cs2.exe", 0.1, None);
+    const OBS_HOLDS: &str = "recorder exe=obs64 hdrOwned=0 hdrRunning=no -> running: HDR is held off";
+    const OBS_TAKES: &str = "recorder exe=obs64 hdrOwned=1 hdrRunning=yes -> running: HDR this app switched goes off and is held off";
+    const OBS_CLOSED: &str = "recorder exe=- hdrOwned=0 hdrRunning=yes -> closed: HDR may come back for a running game";
+    const HELD: &str = "hdr-on game=cs2 -> skipped (held by recorder obs64)";
+    const BACK_ON: &str = r"hdr-on game=- display=\\.\DISPLAY1 inOurMode=no -> on";
+    const OFF_WHILE_OBS: &str = "HDR is off while OBS Studio runs.";
+
+    /// An engine with "SDR while recording" on (as the registry holds it), these programs running and cs2 listed.
+    fn recording(displays: &[&str], programs: &[(u32, &'static str, f64, Option<&'static str>)]) -> (Rig, Engine) {
+        let rig = setup(&[CS2], displays);
+        rig.app.data.write_int("SdrWhileRecording", 1);
+        run(programs);
+        let engine = Engine::start(rig.app);
+        (rig, engine)
+    }
+
+    #[test]
+    fn a_game_that_starts_while_a_recorder_runs_stays_in_sdr() {
+        let (rig, mut e) = recording(&[LG], &[OBS]);
+        assert_eq!(
+            vec![
+                OBS_HOLDS.to_string(),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines()[1..],
+            "the first look sees the recorder"
+        );
+        assert_eq!((false, "SDR – OBS Studio running".to_string()), rig.tip());
+
+        run(&[OBS, GAME]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "scan-detected pid=4120 exe=cs2 ageMs=100 ageFrom=start-time scanEveryMs=250 hdrListed=yes profiled=no exitWatched=yes running=1 steamPending=no graceRunning=no".to_string(),
+                format!("launch game=cs2 from=process steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                HELD.to_string(),
+                r"tracked pid=4120 exe=cs2 hdrSwitched=no modeSwitched=no ours=- hdr=\\.\DISPLAY1:off".to_string(),
+                format!("scan-rate everyMs=1000 was=250 gamesOnLists=1 running=1 paused=no -> {SLOW}"),
+            ],
+            rig.lines(),
+            "the C# app's lines: HDR is not switched on, and nothing waits"
+        );
+        assert_eq!((vec![false], None, None), (rig.hdr(), rig.state(), timer(GRACE)));
+        assert!(said().is_empty(), "nothing was switched off: nothing to say");
+        assert_eq!((false, "SDR – OBS Studio running".to_string()), rig.tip());
+        assert_eq!(
+            Live {
+                hdr_supported: true,
+                game: Some("cs2".to_string()),
+                recorder: Some("OBS Studio".to_string()),
+                ..Default::default()
+            },
+            live(&e),
+            "the harness's recording state (its competitive mode comes with the resolutions)"
+        );
+        for _ in 0..5 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+        }
+        assert!(rig.lines().is_empty() && rig.hdr() == vec![false], "held: the looks switch nothing");
+    }
+
+    #[test]
+    fn a_recorder_that_starts_puts_hdr_back_at_once() {
+        let (rig, mut e) = recording(&[LG], &[GAME]);
+        assert_eq!(vec![true], rig.hdr(), "no recorder yet: HDR for the game");
+        rig.lines();
+
+        run(&[GAME, OBS]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![OBS_TAKES, OFF_1],
+            rig.lines(),
+            "within the one look that sees it, with no wait"
+        );
+        assert_eq!(vec![OFF_WHILE_OBS.to_string()], said());
+        assert_eq!((vec![false], None, None), (rig.hdr(), rig.state(), timer(GRACE)));
+        assert_eq!((false, "SDR – OBS Studio running".to_string()), rig.tip());
+        assert!(
+            rig.app.owned.lock().unwrap().is_empty(),
+            "nothing left for a dying thread to put back"
+        );
+        assert_eq!(Some("OBS Studio"), live(&e).recorder.as_deref());
+
+        // It keeps running: said once, and the game's window doesn't bring HDR back either.
+        run(&[(4120, "cs2.exe", 5.0, Some(D1)), OBS]);
+        for _ in 0..5 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+        }
+        assert!(rig.lines().is_empty() && said().is_empty() && rig.hdr() == vec![false]);
+    }
+
+    #[test]
+    fn a_recorder_that_closes_gives_a_running_game_its_hdr_back() {
+        let (rig, mut e) = recording(&[LG], &[GAME, OBS]);
+        rig.lines();
+        run(&[GAME]);
+        e.on_timer(SCAN);
+        assert_eq!(vec![OBS_CLOSED, BACK_ON], rig.lines());
+        assert_eq!((vec![true], true), (rig.hdr(), rig.state().is_some()), "on, and this app's again");
+        assert!(said().is_empty(), "nothing is said when it comes back");
+        assert_eq!((true, "HDR on – Counter-Strike 2".to_string()), rig.tip());
+        assert_eq!(None, live(&e).recorder);
+
+        // The game closed while the recorder ran: nothing switches when the recorder closes.
+        run(&[OBS]);
+        e.on_timer(SCAN);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        rig.lines();
+        said();
+        assert_eq!(vec![false], rig.hdr());
+        run(&[]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "recorder exe=- hdrOwned=0 hdrRunning=no -> closed: HDR may come back for a running game".to_string(),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines()
+        );
+        assert_eq!((vec![false], (false, "Waiting for a game".to_string())), (rig.hdr(), rig.tip()));
+    }
+
+    #[test]
+    fn the_game_closing_under_a_hold_has_nothing_to_wait_for() {
+        let (rig, mut e) = recording(&[LG], &[GAME, OBS]);
+        rig.lines();
+        run(&[OBS]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(
+            vec!["game-exit pid=4120 exe=cs2 running=0 hdrRunning=no profiledRunning=no ours=-"],
+            rig.lines(),
+            "nothing of this app's is on: no countdown"
+        );
+        assert_eq!(None, timer(GRACE));
+
+        // A recorder that starts inside the countdown: HDR back at once; the countdown's end has nothing left.
+        let (rig, mut e) = recording(&[LG], &[GAME]);
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(Some(3000), timer(GRACE));
+        rig.lines();
+        run(&[OBS]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "recorder exe=obs64 hdrOwned=1 hdrRunning=no -> running: HDR this app switched goes off and is held off".to_string(),
+                OFF_1.to_string(),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec![OFF_WHILE_OBS.to_string()], said());
+        e.on_timer(GRACE);
+        assert_eq!(
+            vec![
+                "grace-fire afterSeconds=3",
+                "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+            ],
+            rig.lines()
+        );
+    }
+
+    #[test]
+    fn with_the_setting_off_a_recorder_changes_nothing() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[OBS, GAME]);
+        let mut e = Engine::start(rig.app);
+        assert!(
+            !rig.lines().iter().any(|line| line.starts_with("recorder")),
+            "off until it is turned on"
+        );
+        assert_eq!(vec![true], rig.hdr());
+        e.on_timer(SCAN);
+        assert!(rig.lines().is_empty());
+        let shown = e.snapshot();
+        assert_eq!((false, None), (shown.settings.sdr_while_recording, shown.live.recorder));
+        assert_eq!(None, rig.app.data.read_int("SdrWhileRecording"), "never written until changed");
+
+        // Turned on while the game and the recorder run: HDR goes back at once.
+        e.send(Command::SetSdrWhileRecording(true));
+        assert_eq!(vec![OBS_TAKES, OFF_1], rig.lines());
+        assert_eq!(vec![OFF_WHILE_OBS.to_string()], said());
+        assert_eq!((vec![false], Some(1)), (rig.hdr(), rig.app.data.read_int("SdrWhileRecording")));
+        let shown = e.snapshot();
+        assert_eq!(
+            (true, Some("OBS Studio")),
+            (shown.settings.sdr_while_recording, shown.live.recorder.as_deref())
+        );
+
+        // And off again: the game gets its HDR back at once.
+        e.send(Command::SetSdrWhileRecording(false));
+        assert_eq!(vec![OBS_CLOSED, BACK_ON], rig.lines());
+        assert_eq!((vec![true], Some(0)), (rig.hdr(), rig.app.data.read_int("SdrWhileRecording")));
+        assert_eq!(None, live(&e).recorder);
+        e.on_timer(SCAN);
+        assert!(rig.lines().is_empty() && said().is_empty());
+
+        // Read back at the next start.
+        e.send(Command::SetSdrWhileRecording(true));
+        let again = Engine::start(rig.app);
+        assert!(again.snapshot().settings.sdr_while_recording);
+    }
+
+    #[test]
+    fn the_setting_alone_keeps_the_looks_going_with_an_empty_list() {
+        let rig = setup(&[], &[LG]);
+        rig.app.data.write_int("SdrWhileRecording", 1);
+        run(&[OBS]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(
+            vec!["start", "recorder"],
+            names(&rig.lines()),
+            "no game on the list, and still the recorder is seen"
+        );
+        assert_eq!(Some(1000), timer(SCAN), "once a second, as with an empty list");
+        assert_eq!(Some("OBS Studio"), live(&e).recorder.as_deref());
+        run(&[]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec!["recorder exe=- hdrOwned=0 hdrRunning=no -> closed: HDR may come back for a running game"],
+            rig.lines()
+        );
+    }
+
+    #[test]
+    fn an_idle_app_with_the_setting_on_does_nothing_between_looks() {
+        let (rig, mut e) = recording(&[LG], &[(1, "explorer.exe", 900.0, None)]);
+        rig.lines();
+        e.sync_due = false;
+        for _ in 0..40 {
+            e.on_timer(SCAN);
+        }
+        assert!(rig.lines().is_empty() && !e.sync_due);
+        assert_eq!(
+            vec![(SCAN, 250), (LATER, 30_000)],
+            TIMERS.with_borrow(|timers| timers.clone().into_iter().collect::<Vec<_>>()),
+            "no timer of its own: the recorder is seen by the looks for games"
+        );
+    }
+
+    #[test]
+    fn hdr_the_user_turned_on_is_left_alone_by_the_hold() {
+        let (rig, mut e) = recording(&[&format!("{LG} on")], &[GAME]);
+        rig.lines();
+        run(&[GAME, OBS]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec!["recorder exe=obs64 hdrOwned=0 hdrRunning=yes -> running: HDR is held off"],
+            rig.lines()
+        );
+        assert_eq!(vec![true], rig.hdr(), "not this app's to switch off");
+        assert!(said().is_empty());
+        assert_eq!(
+            (true, "HDR on – Counter-Strike 2".to_string()),
+            rig.tip(),
+            "HDR is on: the C# tooltip says so"
+        );
+        assert_eq!(Some("OBS Studio"), live(&e).recorder.as_deref());
+        run(&[GAME]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                OBS_CLOSED,
+                r"hdr-on game=- display=\\.\DISPLAY1 -> skipped (HDR already on: not ours to switch back)"
+            ],
+            rig.lines()
+        );
+        e.exit();
+        assert_eq!(vec![true], rig.hdr());
+    }
+
+    #[test]
+    fn recorders_txt_adds_recorders_and_an_edit_applies_when_it_is_saved() {
+        let (rig, mut e) = recording(&[LG], &[GAME, (60, "Capture.EXE", 5.0, None), (61, "medal.exe", 5.0, None)]);
+        let file = rig.dir.join("recorders.txt");
+        let mut header = String::from("\u{feff}");
+        for line in recording::header() {
+            header = header + &line + "\r\n";
+        }
+        assert_eq!(
+            header,
+            crate::testkit::text_of(&file),
+            "written at the start, as the C# app writes it"
+        );
+        assert_eq!(vec![true], rig.hdr(), "nothing on it is running");
+        rig.lines();
+
+        fs::write(&file, "# mine\r\n  C:\\Tools\\capture.exe   # My Capture\r\n").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(SCAN);
+        assert_eq!(vec![true], rig.hdr(), "not before the saving has stopped");
+        assert_eq!(Some(300), timer(RELOAD));
+        e.on_timer(RELOAD);
+        assert_eq!(
+            vec![
+                "recorder exe=capture hdrOwned=1 hdrRunning=yes -> running: HDR this app switched goes off and is held off",
+                OFF_1
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec!["HDR is off while My Capture runs.".to_string()], said());
+        assert_eq!((false, "SDR – My Capture running".to_string()), rig.tip());
+        assert_eq!(Some("My Capture"), live(&e).recorder.as_deref());
+
+        // Another without a name: shown by its exe, once the first is taken off the list.
+        fs::write(&file, "medal.exe\r\n").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(RELOAD);
+        assert_eq!(
+            vec![
+                "recorder exe=- hdrOwned=0 hdrRunning=yes -> closed: HDR may come back for a running game",
+                BACK_ON,
+                "recorder exe=medal hdrOwned=1 hdrRunning=yes -> running: HDR this app switched goes off and is held off",
+                OFF_1,
+            ],
+            rig.lines(),
+            "taken off the list while it runs: as if it closed; then the next look finds the other"
+        );
+        assert_eq!(vec!["HDR is off while medal.exe runs.".to_string()], said());
+        assert_eq!(Some("medal.exe"), live(&e).recorder.as_deref());
+
+        // Empty: the built-in ones only.
+        fs::write(&file, "").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(RELOAD);
+        assert_eq!(vec![OBS_CLOSED, BACK_ON], rig.lines());
+
+        // Deleted: written again at the next reading, with nothing on it.
+        fs::remove_file(&file).unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(RELOAD);
+        assert_eq!(header, crate::testkit::text_of(&file));
+        assert!(rig.lines().is_empty());
+    }
+
+    #[test]
+    fn a_recorders_txt_that_cant_be_read_leaves_the_built_in_ones() {
+        let rig = setup(&[CS2], &[LG]);
+        rig.app.data.write_int("SdrWhileRecording", 1);
+        fs::create_dir(rig.dir.join("recorders.txt")).unwrap();
+        run(&[GAME, OBS]);
+        let e = Engine::start(rig.app);
+        assert_eq!(vec![false], rig.hdr(), "OBS holds HDR off all the same");
+        assert_eq!(Some("OBS Studio"), live(&e).recorder.as_deref());
+        assert!(rig.dir.join("recorders.txt").is_dir(), "left as it is");
+    }
+
+    #[test]
+    fn of_two_recorders_the_hold_names_the_one_still_running() {
+        let (rig, mut e) = recording(&[LG], &[GAME, OBS, (51, "bdcam.exe", 5.0, None)]);
+        assert_eq!(Some("OBS Studio"), live(&e).recorder.as_deref(), "the first in the process list");
+        rig.lines();
+        run(&[GAME, (51, "bdcam.exe", 5.0, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec!["recorder exe=bdcam hdrOwned=0 hdrRunning=yes -> running: HDR is held off"],
+            rig.lines(),
+            "still held, now by Bandicam"
+        );
+        assert_eq!((vec![false], (false, "SDR – Bandicam running".to_string())), (rig.hdr(), rig.tip()));
+    }
+
+    #[test]
+    fn paused_under_a_hold_neither_recorder_nor_resume_switches() {
+        let (rig, mut e) = recording(&[LG], &[GAME, OBS]);
+        rig.lines();
+        e.set_paused(true);
+        assert_eq!(
+            vec!["pause ours=- hdrOwned=0 running=1 -> everything this app switched goes back now"],
+            rig.lines()
+        );
+        said();
+        assert_eq!(
+            (false, "Paused – Ctrl+Alt+H resumes".to_string()),
+            rig.tip(),
+            "paused says so first"
+        );
+        e.set_paused(false);
+        assert_eq!(
+            vec![
+                "resume ours=- hdrOwned=0 running=1 -> switching again for the games that run",
+                "hdr-on game=- -> skipped (held by recorder obs64)",
+            ],
+            rig.lines(),
+            "resumed while the recorder runs: still held"
+        );
+        assert_eq!(vec![false], rig.hdr());
+
+        // The recorder closes while paused: still nothing until resumed.
+        e.set_paused(true);
+        rig.lines();
+        run(&[GAME]);
+        e.on_timer(SCAN);
+        assert_eq!(vec![OBS_CLOSED, "hdr-on game=- -> skipped (paused)"], rig.lines());
+        e.set_paused(false);
+        assert_eq!(vec!["resume", "hdr-on"], names(&rig.lines()));
+        assert_eq!(vec![true], rig.hdr());
+
+        // A recorder that starts while paused finds nothing of this app's on.
+        e.set_paused(true);
+        said();
+        rig.lines();
+        run(&[GAME, OBS]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec!["recorder exe=obs64 hdrOwned=0 hdrRunning=yes -> running: HDR is held off"],
+            rig.lines()
+        );
+        assert!(said().is_empty());
+    }
+
+    #[test]
+    fn steams_play_under_a_hold_switches_nothing() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        e.send(Command::SetSdrWhileRecording(true));
+        run(&[OBS]);
+        e.on_timer(SCAN);
+        rig.lines();
+        play(&mut e, 730);
+        assert_eq!(
+            vec![
+                RUNS_CS2.to_string(),
+                format!("launch game=cs2 from=steam steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                HELD.to_string(),
+                "steam-prelaunch exe=cs2 hdrSwitched=no modeSwitched=no ours=- -> waiting up to 60 s for the game's process".to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!(
+            (vec![false], Some(60_000)),
+            (rig.hdr(), timer(STEAM)),
+            "the wait for the game runs all the same"
+        );
+        e.on_timer(STEAM);
+        assert_eq!(
+            vec![
+                "steam-timeout steamGame=cs2 running=0 -> the game Steam was starting didn't appear within 60 s of Play: settling"
+                    .to_string(),
+                "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1".to_string(),
+            ],
+            rig.lines()
+        );
+
+        // A recorder that starts while Steam is starting the game: what Play switched goes back at once.
+        run(&[]);
+        e.on_timer(SCAN);
+        play(&mut e, 730);
+        rig.lines();
+        run(&[OBS]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "recorder exe=obs64 hdrOwned=1 hdrRunning=no -> running: HDR this app switched goes off and is held off",
+                OFF_1
+            ],
+            rig.lines()
+        );
+        assert_eq!((vec![false], Some(60_000)), (rig.hdr(), timer(STEAM)));
+    }
+
+    #[test]
+    fn hdr_windows_wont_switch_off_for_a_recorder_is_tried_again_while_the_game_runs() {
+        let (rig, mut e) = recording(&[LG], &[GAME]);
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on refuse")).unwrap();
+        rig.lines();
+        run(&[GAME, OBS]);
+        e.on_timer(SCAN);
+        let off = r#"hdr-off display=\\.\DISPLAY1 why="nothing needs HDR on it any more""#;
+        assert_eq!(
+            vec![
+                OBS_TAKES.to_string(),
+                format!("{off} by=event try=1/3 -> FAILED (Windows refused, HDR is still on): still this app's, tried again by the scan in a second"),
+                format!("{off} by=scan-retry try=2/3 -> FAILED (Windows refused, HDR is still on): still this app's, tried again by the scan in a second"),
+            ],
+            rig.lines(),
+            "the game still runs, but the recorder doesn't want HDR: the same look's chores try again"
+        );
+        assert_eq!(vec![OFF_WHILE_OBS.to_string()], said(), "said all the same, as in the C# app");
+        assert_eq!((1, true), (e.owned.len(), rig.state().is_some()), "still ours, and written down");
+
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on")).unwrap();
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert_eq!(vec![format!("{off} by=scan-retry try=- -> off")], rig.lines());
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()));
+    }
+
+    #[test]
+    fn exit_and_a_dying_thread_under_a_hold_put_back_only_what_is_still_ours() {
+        // Held: nothing of this app's is on, so nothing is switched on the way out.
+        let (rig, mut e) = recording(&[LG], &[GAME, OBS]);
+        rig.lines();
+        e.exit();
+        assert_eq!(
+            vec![
+                "exit ours=- hdrOwned=0 running=1 -> putting back whatever is still switched",
+                "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec![false], rig.hdr());
+        put_back(rig.app);
+        assert!(rig.lines().is_empty(), "a dying thread finds nothing to put back either");
+
+        // HDR Windows refused to switch off when the recorder started: still ours, and Exit tries again.
+        for dying in [false, true] {
+            let (rig, mut e) = recording(&[LG], &[GAME]);
+            fs::write(rig.dir.join("displays.fake"), format!("{LG} on refuse")).unwrap();
+            run(&[GAME, OBS]);
+            e.on_timer(SCAN);
+            fs::write(rig.dir.join("displays.fake"), format!("{LG} on")).unwrap();
+            rig.lines();
+            if dying {
+                let app = rig.app;
+                std::thread::spawn(move || put_back(app)).join().unwrap(); // what last_chance does
+            } else {
+                e.exit();
+            }
+            assert_eq!(OFF_1, rig.lines().last().unwrap().as_str(), "dying: {dying}");
+            assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "dying: {dying}");
+        }
     }
 }
