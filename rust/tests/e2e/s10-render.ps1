@@ -64,6 +64,17 @@ Check 'u2.1a' ($failed.Count -eq 0) "both builds draw all $($sets.Count) argumen
 Check 'u2.1b' ($sizeBad.Count -eq 0) 'each pair of pictures has the same size' ($sizeBad -join '; ')
 Check 'u2.5' (-not (Get-ChildItem $data -Force)) '--render-flyout writes nothing in the data folder' "files: $((Get-ChildItem $data -Force | ForEach-Object Name) -join ', ')"
 Write-Host "         worst share of clearly differing pixels: $worst %"
+# A few of the pairs into the run's log as text, for reading where the run's files cannot be fetched.
+$jpeg = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+$quality = [Drawing.Imaging.EncoderParameters]::new(1); $quality.Param[0] = [Drawing.Imaging.EncoderParameter]::new([Drawing.Imaging.Encoder]::Quality, 88L)
+foreach ($n in 'dark-live-running', 'light-live-paused', 'dark-games-running', 'hc-settings-running', 'light-settings-idle', 'page-cs2-bright', 'page-r5apex', 'list-res', 'list-add', 'search-hit', 'notice', 'scale1.5-live') {
+    $png = Join-Path $dir "$n.both.png"; if (-not (Test-Path $png)) { continue }
+    $img = [Drawing.Bitmap]::new($png); $ms = [IO.MemoryStream]::new(); $img.Save($ms, $jpeg, $quality); $img.Dispose()
+    $text = [Convert]::ToBase64String($ms.ToArray())
+    Write-Host "PICTURE-BEGIN $n"
+    for ($i = 0; $i -lt $text.Length; $i += 4000) { Write-Host ('PICTURE ' + $text.Substring($i, [math]::Min(4000, $text.Length - $i))) }
+    Write-Host "PICTURE-END $n"
+}
 
 # 4. Bad arguments: never a hang or a dialog.
 $bad = @(@('--scale', '0'), @('--scale', 'abc'), @('--view', 'game', '--game', 'nosuchgame'), @('--focus', 'nosuchkey'), @('--bogus'), @('--theme'))
