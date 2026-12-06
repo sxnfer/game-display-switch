@@ -182,7 +182,7 @@ pub fn near(wanted: i32, rates: &[i32]) -> i32 {
     if wanted <= 0 {
         return 0;
     }
-    [wanted, wanted + 1, wanted - 1]
+    [wanted, wanted.wrapping_add(1), wanted - 1]
         .into_iter()
         .find(|rate| rates.contains(rate))
         .unwrap_or(0)
