@@ -117,7 +117,11 @@ function Save-Results([string]$name) {
 function Get-DummyGame {
     $exe = Join-Path $Out 'dsbench-game.exe'
     if (-not (Test-Path $exe)) {
-        Add-Type -OutputAssembly $exe -OutputType WindowsApplication -TypeDefinition 'public static class G { public static void Main(string[] a) { System.Threading.Thread.Sleep(1000 * (a.Length > 0 ? int.Parse(a[0]) : 5)); } }'
+        # The C# compiler that ships with Windows, as build.cmd uses (PowerShell 7's Add-Type cannot write an exe).
+        $src = Join-Path $Out 'dsbench-game.cs'
+        'public static class G { public static void Main(string[] a) { System.Threading.Thread.Sleep(1000 * (a.Length > 0 ? int.Parse(a[0]) : 5)); } }' | Set-Content $src -Encoding ascii
+        & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ "/out:$exe" $src | Out-Null
+        if (-not (Test-Path $exe)) { throw 'the stand-in game could not be built' }
     }
     $exe
 }
