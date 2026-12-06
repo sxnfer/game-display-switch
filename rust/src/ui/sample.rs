@@ -144,7 +144,7 @@ pub fn sample(state: &str) -> Snapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::games::tests::cards;
     use super::super::games::*;
     use super::super::live::tests::layers;
@@ -721,7 +721,7 @@ mod tests {
         }
     }
 
-    fn any_snapshot(g: &mut Gen) -> Snapshot {
+    pub fn any_snapshot(g: &mut Gen) -> Snapshot {
         const GDIS: [&str; 4] = [r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3", ""];
         let gdi = |g: &mut Gen| g.pick(&GDIS).to_string();
         let games = g.list(0, 6, |g| Game {
