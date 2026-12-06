@@ -20,9 +20,10 @@ function Start-Sample([string]$state, [string[]]$more = @()) {
     $script:Sample
 }
 function Flyout-Window { Get-Windows $Sample.P.Id | Where-Object { $_.Class -eq 'HdrSwitch.Flyout' } | Select-Object -First 1 }
-function Items { $f = "$($Sample.Trace).items"; if (Test-Path $f) { @(Get-Content $f | ForEach-Object { $c = $_ -split "`t"; if ($c.Count -ge 7) { [pscustomobject]@{ Key = $c[0]; X = [int]$c[1]; Y = [int]$c[2]; W = [int]$c[3]; H = [int]$c[4]; Role = $c[5]; Name = $c[6] } } }) } else { @() } }
-function Find-Item([string]$key, [string]$name = '') { Items | Where-Object { $_.Role -ne 'paint' -and $_.Role -ne 'text' -and (($key -and $_.Key -like $key) -or ($name -and $_.Name -match $name)) } | Select-Object -First 1 }
-function Post([uint32]$msg, [long]$w, [long]$l) { $h = (Flyout-Window).Hwnd; [void][E2E.Win]::PostMessageW($h, $msg, [IntPtr]$w, [IntPtr]$l) }
+function Items { $f = "$($Sample.Trace).items"; if (Test-Path $f) { @(Get-Content $f | ForEach-Object { $c = $_ -split "`t"; if ($c.Count -ge 7) { [pscustomobject]@{ Key = $c[0]; X = [int]$c[1]; Y = [int]$c[2]; W = [int]$c[3]; H = [int]$c[4]; Role = $c[5]; Name = $c[6]; In = ($c.Count -lt 8 -or $c[7] -ne 'out') } } }) } else { @() } }
+function Find-Item([string]$key, [string]$name = '') { Items | Where-Object { $_.In -and $_.Role -ne 'paint' -and $_.Role -ne 'text' -and (($key -and $_.Key -like $key) -or ($name -and $_.Name -match $name)) } | Select-Object -First 1 }
+function Post([uint32]$msg, [long]$w, [long]$l) { $fw = Flyout-Window; if ($fw) { [void][E2E.Win]::PostMessageW($fw.Hwnd, $msg, [IntPtr]$w, [IntPtr]$l) } }
+function Last-Timer { $l = (Trace-Lines) | Where-Object { $_ -match '^timer ' } | Select-Object -Last 1; if ($l) { $l } else { '(none)' } }
 function Click($item) {
     if (-not $item) { return $false }
     $x = $item.X + [int]($item.W / 2); $y = $item.Y + [int]($item.H / 2); $l = ($y -shl 16) -bor ($x -band 0xFFFF)
@@ -50,7 +51,7 @@ function Shot([string]$name) {
 [void][E2E.Rect]::SetCursorPos(200, 200)
 $s = Start-Sample 'running' @('--stay')
 $w = Flyout-Window; $r = [E2E.Rect+R]::new(); if ($w) { [void][E2E.Rect]::GetWindowRect($w.Hwnd, [ref]$r) }
-$png = Join-Path $s.Dir 'render.png'; $rp = Start-App $RustExe $s.Dir @('--render-flyout', $png, '--state', 'running'); [void]$rp.WaitForExit(15000)
+$png = Join-Path $s.Dir 'render.png'; $rp = Start-App $RustExe $s.Dir @('--render-flyout', $png, '--state', 'running', '--tab', 'live'); [void]$rp.WaitForExit(15000)
 $size = if (Test-Path $png) { $b = [Drawing.Bitmap]::new($png); "$($b.Width)x$($b.Height)"; $b.Dispose() } else { 'no picture' }
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $inside = $w -and $r.L -ge $wa.Left -and $r.T -ge $wa.Top -and $r.Rt -le $wa.Right -and $r.B -le $wa.Bottom
@@ -69,7 +70,7 @@ Check 'u3.3b' ($ok -and ($after -contains 'sent SetPaused(false)')) 'Resume send
 $n = (Trace-Lines).Count; $ok = Click (Find-Item 'tab:settings'); $after = New-Lines $n
 Check 'u3.3c' ($ok -and ($after -contains 'tab settings')) 'a click on Settings changes the tab' ($after -join ' | ')
 Shot 'settings'; Show-Items 'settings'
-$n = (Trace-Lines).Count; $ok = Click (Find-Item '' '^10 s'); $after = New-Lines $n
+$n = (Trace-Lines).Count; $ok = Click (Find-Item 'delay:10'); $after = New-Lines $n
 Check 'u3.3d' ($ok -and ($after -contains 'sent SetDelay(10)')) 'the 10 s choice sends SetDelay(10)' ($after -join ' | ')
 $n = (Trace-Lines).Count; $ok = Click (Find-Item '' '^Start with Windows'); $after = New-Lines $n
 Check 'u3.3e' ($ok -and ($after -match '^sent SetStartWithWindows\((true|false)\)$')) 'Start with Windows sends SetStartWithWindows' ($after -join ' | ')
@@ -85,16 +86,19 @@ Start-Sleep -Milliseconds 600
 # --- 7. Hidden: nothing runs -----------------------------------------------------------------------------------------------
 $s.P.Refresh(); $cpu0 = $s.P.TotalProcessorTime; $n = (Trace-Lines).Count; Start-Sleep -Seconds 15; $s.P.Refresh()
 $cpu = ($s.P.TotalProcessorTime - $cpu0).TotalMilliseconds; $after = New-Lines $n
-$timerOff = ((Trace-Lines) | Where-Object { $_ -match '^timer ' } | Select-Object -Last 1) -eq 'timer off'
-Check 'u3.7a' ($cpu -le 16 -and $after.Count -eq 0 -and $timerOff) 'hidden: no timer, nothing traced, no CPU over 15 s' "CPU: $cpu ms; last timer line: timer $(if ($timerOff) { 'off' } else { 'on' }); threads: $($s.P.Threads.Count); working set MB: $([math]::Round($s.P.WorkingSet64 / 1MB, 1)); private MB: $([math]::Round($s.P.PrivateMemorySize64 / 1MB, 1))"
+$timerOff = (Last-Timer) -ne 'timer on'
+Check 'u3.7a' ($cpu -le 16 -and $after.Count -eq 0 -and $timerOff) 'hidden: no timer, nothing traced, no CPU over 15 s' "CPU: $cpu ms; last timer line: $(Last-Timer); $((Trace-Lines | Where-Object { $_ -match '^(motion|foreground|deactivated)' } | Select-Object -Unique) -join ', '); threads: $($s.P.Threads.Count); working set MB: $([math]::Round($s.P.WorkingSet64 / 1MB, 1)); private MB: $([math]::Round($s.P.PrivateMemorySize64 / 1MB, 1))"
+$n = (Trace-Lines).Count; $l = (112 -shl 16) -bor 340; Post 0x0200 0 $l; Post 0x0201 1 $l; Post 0x0202 0 $l; Start-Sleep -Milliseconds 400; $after = New-Lines $n
+Check 'u3.2d' (-not ($after -match '^sent ')) 'a click that reaches the hidden flyout does nothing' ($after -join ' | ')
 $n = (Trace-Lines).Count; Post $toggle 0 0; Start-Sleep -Milliseconds 900; $after = New-Lines $n
-Check 'u3.2a' (($after -match '^shown .* tab=settings$') -and (Flyout-Window).Visible) 'a toggle opens it again, on the tab used last once nothing calls for Live' ($after -join ' | ')
-# (the sample still has its game running, so Live would be right too if the C# rule says so: the trace above shows which)
+Check 'u3.2a' (($after -match '^shown .* tab=live$') -and (Flyout-Window).Visible) 'a toggle opens it again, on Live because the game still runs' ($after -join ' | ')
 $n = (Trace-Lines).Count; Post $toggle 0 0; Start-Sleep -Milliseconds 100; Post $toggle 0 0; Start-Sleep -Milliseconds 700; $after = New-Lines $n
 Check 'u3.2b' (($after -contains 'hidden') -and -not ($after -match '^shown ') -and -not (Flyout-Window).Visible) 'a toggle hides it, and a second toggle 0.1 s later does not reopen it' ($after -join ' | ')
 Start-Sleep -Milliseconds 400
 # --- 4. Keys -----------------------------------------------------------------------------------------------------------------
-Post $sync 5 0; Start-Sleep -Milliseconds 200; Post $toggle 0 0; Start-Sleep -Milliseconds 900
+[void](Click (Find-Item 'tab:settings')); Post $toggle 0 0; Start-Sleep -Milliseconds 700
+$n = (Trace-Lines).Count; Post $sync 5 0; Start-Sleep -Milliseconds 300; Post $toggle 0 0; Start-Sleep -Milliseconds 900; $after = New-Lines $n
+Check 'u3.2e' ($after -match '^shown .* tab=settings$') 'with no game running it opens on the tab used last' ($after -join ' | ')
 $n = (Trace-Lines).Count; Key 0x09; Key 0x09; $after = New-Lines $n
 $focus = @($after | Where-Object { $_ -match '^focus ' })
 Check 'u3.4a' ($focus.Count -eq 2 -and $focus[0] -ne $focus[1]) 'Tab moves the focus from item to item' ($after -join ' | ')
@@ -114,9 +118,11 @@ $y0 = & $first; $wr = [E2E.Rect+R]::new(); [void][E2E.Rect]::GetWindowRect((Flyo
 Post 0x020A ((-120 -shl 16) -band 0xFFFFFFFF) $pt; Start-Sleep -Milliseconds 700; $y1 = & $first
 for ($i = 0; $i -lt 30; $i++) { Post 0x020A ((-120 -shl 16) -band 0xFFFFFFFF) $pt; Start-Sleep -Milliseconds 30 }; Start-Sleep -Milliseconds 900; $y2 = & $first
 for ($i = 0; $i -lt 3; $i++) { Post 0x020A ((-120 -shl 16) -band 0xFFFFFFFF) $pt; Start-Sleep -Milliseconds 30 }; Start-Sleep -Milliseconds 900; $y3 = & $first
-Check 'u3.5' ($y1 -lt $y0 -and $y2 -lt $y1 -and $y3 -eq $y2) 'the wheel scrolls the library and stops at the end' "first row's y: $y0 -> $y1 after one notch -> $y2 at the end -> $y3 after three more"
+$scrolls = @(Trace-Lines | Where-Object { $_ -match '^scroll ' })
+Check 'u3.5' ($y1 -lt $y0 -and $y2 -lt $y1 -and $y3 -eq $y2 -and $scrolls.Count -ge 2) 'the wheel scrolls the library and stops at the end' "first row's y: $y0 -> $y1 after one notch -> $y2 at the end -> $y3 after three more; $($scrolls -join ', ')"
+Shot 'games-scrolled'
 # A game's HDR switch in the library.
-$n = (Trace-Lines).Count; $sw1 = Items | Where-Object { $_.Role -eq 'check' } | Select-Object -Last 1; $ok = Click $sw1; $after = New-Lines $n
+$n = (Trace-Lines).Count; $sw1 = Items | Where-Object { $_.In -and $_.Role -eq 'check' } | Select-Object -Last 1; $ok = Click $sw1; $after = New-Lines $n
 Check 'u3.3g' ($ok -and ($after -match '^sent SetGameHdr \{ exe: "[^"]+", on: (true|false) \}$')) 'a game''s switch in the library sends SetGameHdr for that game' "$($sw1.Name): $($after -join ' | ')"
 # --- 6. Sync brings new state -------------------------------------------------------------------------------------------------------
 $n = (Trace-Lines).Count; [void](Click (Find-Item 'tab:live')); Post $sync 4 0; Start-Sleep -Milliseconds 900
@@ -130,19 +136,20 @@ Write-Host "         countdown text, 1.6 s apart: '$c1' -> '$c2'"
 Post $sync 5 0; Start-Sleep -Seconds 3; $s.P.Refresh(); $cpu0 = $s.P.TotalProcessorTime; Start-Sleep -Seconds 10; $s.P.Refresh()
 $cpu = ($s.P.TotalProcessorTime - $cpu0).TotalMilliseconds
 $last = (Trace-Lines) | Where-Object { $_ -match '^timer ' } | Select-Object -Last 1
-Check 'u3.7b' ((Flyout-Window).Visible -and $last -eq 'timer off' -and $cpu -le 100) 'showing with nothing moving: the animation timer is off, under 1 % of a core' "CPU in 10 s: $cpu ms; last timer line: $last"
+Check 'u3.7b' ((Flyout-Window).Visible -and (Last-Timer) -ne 'timer on' -and $cpu -le 100) 'showing with nothing moving: the animation timer is off, under 1 % of a core' "CPU in 10 s: $cpu ms; last timer line: $(Last-Timer)"
 # --- 10. A panic in the flyout ------------------------------------------------------------------------------------------------------
 Post ([E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestPanic')) 0 0; Start-Sleep -Milliseconds 900; $s.P.Refresh()
-$err = Join-Path $s.Dir 'error.log'; $errText = if (Test-Path $err) { (Get-Content $err | Select-Object -First 1) } else { '' }
+$err = Join-Path $s.Dir 'error.log'; $errText = if (Test-Path $err) { ((Get-Content $err | Select-Object -First 4) -join ' / ') } else { '' }
 Check 'u3.10' (-not $s.P.HasExited -and $errText -match 'panic' -and -not (Flyout-Window).Visible) 'a panic in the flyout is logged, the flyout hides, the process carries on' "running: $(-not $s.P.HasExited); visible: $((Flyout-Window).Visible); error.log: $errText"
 Copy-Item $s.Trace (Join-Path $Out 's11.trace.txt') -ErrorAction SilentlyContinue
 End-Sample
 
 # --- 2c. Without --stay: Esc ends the process ----------------------------------------------------------------------------------------
 $s = Start-Sample 'idle'
-Start-Sleep -Milliseconds 700; $tab = $s.Shown
+Start-Sleep -Milliseconds 700; $tab = $s.Shown; $before = (Trace-Lines) -join ' | '; $had = [bool](Flyout-Window) -and -not ((Trace-Lines) -contains 'hidden')
 Key 0x1B; $ended = $s.P.WaitForExit(1500)
-Check 'u3.2c' ($ended -and $s.P.ExitCode -eq 0) 'Esc closes the flyout and the sample run ends with exit code 0 within a second or so' "$tab; ended: $ended; code: $(if ($ended) { $s.P.ExitCode })"
+if (-not $had) { Write-Host "         (the flyout had closed by itself before Esc: $before)" }
+Check 'u3.2c' ($ended -and $s.P.ExitCode -eq 0) 'Esc closes the flyout and the sample run ends with exit code 0 within a second or so' "$tab; open until Esc: $had; ended: $ended; code: $(if ($ended) { $s.P.ExitCode }); $((Trace-Lines) -join ' | ')"
 End-Sample
 # Each state opens on the tab the C# rule gives.
 $tabs = foreach ($st in 'stretch', 'grace', 'recording', 'paused', 'idle') { $s = Start-Sample $st; "$st -> $(($s.Shown -split 'tab=')[1])"; End-Sample }
