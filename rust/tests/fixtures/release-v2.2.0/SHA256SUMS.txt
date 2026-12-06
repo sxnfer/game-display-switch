@@ -1,0 +1,2 @@
+# version 2.2.0
+63d7b98c56f298ece9d79ffecc7f891ab4670d1e516f8ad6a85afce43b98d1e9  HdrSwitch.exe
