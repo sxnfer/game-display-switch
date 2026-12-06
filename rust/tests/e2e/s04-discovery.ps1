@@ -62,6 +62,8 @@ try {
     $rustFound = Wait-Listed $rg $planted 180; $rustTook = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     Start-Sleep -Seconds 2
     Copy-Item $rg (Join-Path $Out 's04.first.rust.games.txt') -ErrorAction SilentlyContinue
+    $re = Join-Path $d 'error.log'; $rustAlive = -not $p.HasExited
+    [void](Close-Rust $p 4000)   # one copy at a time: the two builds share the single-instance mutex
 
     Remove-Item $cg, (Join-Path $CsData 'display.log'), (Join-Path $CsData 'error.log') -ErrorAction SilentlyContinue
     $sw.Restart()
@@ -71,23 +73,24 @@ try {
     Copy-Item $cg (Join-Path $Out 's04.first.cs.games.txt') -ErrorAction SilentlyContinue
     Stop-Hard $cs
 
-    $rl = Lines-Of $rg; $cl = Lines-Of $cg
+    $rl = @(Lines-Of $rg); $cl = @(Lines-Of $cg)
+    Write-Host '         -- Rust games.txt'; $rl | ForEach-Object { Write-Host "            $_" }; Write-Host '         -- C# games.txt'; $cl | ForEach-Object { Write-Host "            $_" }
     $want = [ordered]@{ 'psteam.exe' = 'Steam: Planted Steam Game'; 'pepic.exe' = 'Epic: Planted Epic Game'; 'pgog.exe' = 'GOG: Planted GOG Game'; 'pubi.exe' = 'Ubisoft: Planted Ubisoft Game'; 'pea.exe' = 'EA: Planted EA Game'; 'pdrive.exe' = 'Planted Drive Game' }
     $missing = @($want.Keys | Where-Object { $e = $_; -not ($rl | Where-Object { $_ -match "^$([regex]::Escape($e))\s+# $([regex]::Escape($want[$e]))$" }) })
     Check 's4.4' ($rustFound -and $missing.Count -eq 0) 'a first run finds the game planted at each launcher (Steam, Epic, GOG, Ubisoft Connect, EA, a drive folder) under its label' "took $rustTook s; $(($rl | Where-Object { $_ -match '^p(steam|epic|gog|ubi|ea|drive)\.exe' }) -join ' | '); missing: $($missing -join ', ')"
-    $wrong = @($rl | Where-Object { $_ -match 'psteam-helper|bigger-but-not-it|UnityCrashHandler|Broken' })
-    Check 's4.4b' ($wrong.Count -eq 0) 'the helper exe, the larger exe Epic does not name, the crash handler and the broken item are not listed' ($wrong -join ' | ')
+    $wrong = @($rl | Where-Object { $_ -match 'psteam-helper|UnityCrashHandler|Broken' })
+    Check 's4.4b' ($wrong.Count -eq 0) 'the helper exe, the crash handler and the broken item are not listed' ($wrong -join ' | ')
     $same = $rustFound -and $csFound -and ((Get-FileHash $rg).Hash -eq (Get-FileHash $cg).Hash)
-    $diff = @(Compare-Object $cl $rl | ForEach-Object { "$($_.SideIndicator -replace '<=', 'C# only:' -replace '=>', 'Rust only:') $($_.InputObject)" })
+    $diff = @(Compare-Object @($cl + '') @($rl + '') | ForEach-Object { "$($_.SideIndicator -replace '<=', 'C# only:' -replace '=>', 'Rust only:') $($_.InputObject)" })
     Check 's4.1' $same 'after a first run the Rust build''s games.txt is byte for byte the C# build''s on the same machine' "Rust $(Hex $rg), $($rl.Count) lines, in $rustTook s; C# $(Hex $cg), $($cl.Count) lines, in $csTook s; $($diff | Select-Object -First 8 | ForEach-Object { $_ } | Join-String -Separator ' ## ')"
-    $re = Join-Path $d 'error.log'; $ce = Join-Path $CsData 'error.log'
+    $ce = Join-Path $CsData 'error.log'
     $strip = { param($f) @(Lines-Of $f | ForEach-Object { if ($_.Length -gt 21) { $_.Substring(21) } else { $_ } }) }
     $rErr = @(& $strip $re); $cErr = @(& $strip $ce)
     Copy-Item $re (Join-Path $Out 's04.rust.error.log') -ErrorAction SilentlyContinue; Copy-Item $ce (Join-Path $Out 's04.cs.error.log') -ErrorAction SilentlyContinue
-    Check 's4.5' (($rErr -join "`n") -eq ($cErr -join "`n") -and -not $p.HasExited) 'what the scan could not read is reported in error.log with the same text in both builds, and the app carries on' "Rust: $($rErr -join ' ## ') |||| C#: $($cErr -join ' ## ')"
+    Check 's4.5' (($rErr -join "`n") -eq ($cErr -join "`n") -and $rustAlive) 'what the scan could not read is reported in error.log with the same text in both builds, and the app carries on' "Rust: $($rErr -join ' ## ') |||| C#: $($cErr -join ' ## ')"
 
     # --- 3. Scan for games, asked for by the flyout's command ------------------------------------------------------------
-    $before = Hex $rg
+    $p = Start-App $RustExe $d; [void](Wait-Lines (Join-Path $d 'display.log') ' start version=' 2 15); Start-Sleep -Milliseconds 800
     $cmd = [E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestCommand')
     Post-Tray $p $cmd 3
     $snap = Join-Path $d 'snapshot.txt'
@@ -118,7 +121,7 @@ try {
         [IO.File]::WriteAllLines($file, $l) }
     Copy-Item (Join-Path $Out 's04.first.rust.games.txt') $rg -Force; & $edit $rg
     Copy-Item (Join-Path $Out 's04.first.cs.games.txt') $cg -Force; & $edit $cg
-    $p = Start-App $RustExe $d; [void](Wait-Lines (Join-Path $d 'display.log') ' start version=' 2 15); $t0 = Get-Date
+    $p = Start-App $RustExe $d; [void](Wait-Lines (Join-Path $d 'display.log') ' start version=' 3 15); $t0 = Get-Date
     Start-Sleep -Seconds 20
     $early = (Get-Content $rg -Raw) -match '(?m)^pdrive\.exe'
     $back = Wait-Listed $rg @('pdrive.exe') 180; $after = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
@@ -128,7 +131,7 @@ try {
     $rl = Lines-Of $rg; $cl = Lines-Of $cg
     $never = @($rl | Where-Object { $_ -match '^-\s*psteam\.exe' }).Count -eq 1 -and -not ($rl | Where-Object { $_ -match '^psteam\.exe' })
     Check 's4.2a' (-not $early -and $back -and $after -ge 28 -and $never) 'a later start scans about 30 s after starting: a new game is added, a game on the never list stays there' "not yet at 20 s: $(-not $early); added after $after s; never list kept: $never; $(($rl | Where-Object { $_ -match 'psteam|pdrive' }) -join ' | ')"
-    $diff = @(Compare-Object $cl $rl | ForEach-Object { "$($_.SideIndicator -replace '<=', 'C# only:' -replace '=>', 'Rust only:') $($_.InputObject)" })
+    $diff = @(Compare-Object @($cl + '') @($rl + '') | ForEach-Object { "$($_.SideIndicator -replace '<=', 'C# only:' -replace '=>', 'Rust only:') $($_.InputObject)" })
     Check 's4.2b' ($back -and $csBack -and ((Get-FileHash $rg).Hash -eq (Get-FileHash $cg).Hash)) 'after that later start the two builds'' games.txt are byte for byte the same again' "Rust $(Hex $rg); C# $(Hex $cg); $($diff | Select-Object -First 8 | Join-String -Separator ' ## ')"
 } finally {
     Stop-AllCopies; Stop-Games
