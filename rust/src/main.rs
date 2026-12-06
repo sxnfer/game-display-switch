@@ -24,6 +24,7 @@ mod scan;
 mod steam;
 mod switchlog;
 mod tray;
+mod updater;
 
 #[cfg(test)]
 mod prop;
