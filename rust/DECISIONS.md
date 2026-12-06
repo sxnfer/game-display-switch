@@ -31,6 +31,8 @@ that touches releases or signing, is not decided here: those wait for the owner.
 | D-024 | The updater's `https_get` accepts `http://` only for `127.0.0.1` (its own test listener), never follows https to http, and stops at 2 MB for text and 64 MB for the exe. Timeouts are 100 s, .NET `WebClient`'s default. | The listener test needs plain HTTP; nothing the app asks for can use it. | Decided by Claude, to be reviewed |
 | D-025 | Download addresses are matched to the two GitHub prefixes with only A–Z folded, stricter than .NET's `OrdinalIgnoreCase`. | A host spelled with a look-alike letter is not github.com. This is the one place the Rust updater is deliberately stricter than the C# one. | Decided by Claude, to be reviewed |
 | D-026 | A release the JSON step drops (a foreign download address, a missing file) is dropped without a log line, as the C# `Parse` does; only a failed signature, version or checksum check is logged. | Parity. Say if you would rather have a line in `error.log` for these too. | Decided by Claude, to be reviewed |
+| D-027 | The flyout writes numbers with a decimal point (`92.5 %`, `24.6″`) whatever the Windows region. The C# app follows the region (`92,5 %` on a German Windows). | The docs show a point; following the region needs a locale call for two labels. Say if you want the region followed. | Decided by Claude, to be reviewed |
+| D-028 | Inside the flyout's model the C# view values are kept (`LiveState`, `GameInfo`, `-1` for "Windows' own" brightness), built from the contract's `Snapshot` at the edge. | The ported checks then assert the same numbers and strings as the C# ones. | Decided by Claude, to be reviewed |
 
 ## Open, for the owner
 
