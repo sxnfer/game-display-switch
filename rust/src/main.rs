@@ -17,6 +17,7 @@ mod guard;
 mod switchlog;
 mod tray;
 mod ui;
+mod updater;
 
 #[cfg(test)]
 mod prop;
