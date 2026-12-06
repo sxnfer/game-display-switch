@@ -144,5 +144,14 @@ $d = New-Run 'core-idle' $false
 $p = Start-App $RustExe $d; Started $d; Start-Sleep -Seconds 3
 $n = @(Read-Log (Log-Of $d)).Count; $cpu0 = $p.TotalProcessorTime; Start-Sleep -Seconds 20; $p.Refresh()
 $n2 = @(Read-Log (Log-Of $d)).Count; $cpu = ($p.TotalProcessorTime - $cpu0).TotalMilliseconds
-Check 's2.12' ($n2 -eq $n -and $p.Threads.Count -le 3 -and -not (Test-Path (Join-Path $d 'error.log'))) 'idle: no log line on a timer, no spare threads, no errors' "lines written in 20 s: $($n2 - $n); threads: $($p.Threads.Count); CPU in 20 s at the 250 ms look: $cpu ms ($([math]::Round($cpu / 200, 2)) % of a core); private MB: $([math]::Round($p.PrivateMemorySize64 / 1MB, 1)); handles: $($p.HandleCount)"
+# The thread count is reported, not judged: Windows adds thread-pool workers of its own to any process with a window
+# and lets them go after a while. What is judged is that nothing runs between looks: no log line, next to no CPU.
+$pct = [math]::Round($cpu / 200, 2)
+Check 's2.12' ($n2 -eq $n -and $pct -lt 1 -and -not (Test-Path (Join-Path $d 'error.log'))) 'idle: no log line on a timer, under 1 % of a core at the 250 ms look, no errors' "lines written in 20 s: $($n2 - $n); CPU in 20 s: $cpu ms ($pct % of a core); threads: $($p.Threads.Count); private MB: $([math]::Round($p.PrivateMemorySize64 / 1MB, 1)); handles: $($p.HandleCount)"
 [void](Close-Rust $p 3000)
+# The C# build idle on the same machine, for scale (not a check).
+[IO.File]::WriteAllLines((Join-Path $CsData 'games.txt'), $list)
+$cs = Start-App $CsExe $null; [void](Wait-Lines (Join-Path $CsData 'display.log') ' start version=' 1 15); Start-Sleep -Seconds 3
+$cpu0 = $cs.TotalProcessorTime; Start-Sleep -Seconds 20; $cs.Refresh(); $cpu = ($cs.TotalProcessorTime - $cpu0).TotalMilliseconds
+Write-Host "         C# idle for scale: CPU in 20 s: $cpu ms ($([math]::Round($cpu / 200, 2)) % of a core); threads: $($cs.Threads.Count); private MB: $([math]::Round($cs.PrivateMemorySize64 / 1MB, 1)); handles: $($cs.HandleCount)"
+Stop-Hard $cs
