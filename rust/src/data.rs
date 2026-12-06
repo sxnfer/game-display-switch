@@ -2,6 +2,7 @@
 //! HDRSWITCH_DATA set (a test run) the files go to that folder instead and the registry names are test ones, so
 //! nothing a test does can reach the user's own lists, logs or settings.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -17,7 +18,6 @@ pub struct Data {
     // The app was called HDR Switch until 1.6.0. These names stay as they were so an update keeps the startup
     // entry and the settings of the copy it replaces.
     /// The key under HKEY_CURRENT_USER with the app's settings.
-    #[allow(dead_code)] // until the settings are ported
     pub settings_key: &'static str,
     /// The app's value under RUN_KEY.
     #[allow(dead_code)] // until Start with Windows is ported
@@ -62,6 +62,182 @@ fn app_data() -> PathBuf {
 #[cfg(not(windows))]
 fn app_data() -> PathBuf {
     PathBuf::new()
+}
+
+// ---- settings ----
+//
+// The app's few settings are values under `settings_key`, as the C# app keeps them: whole numbers (SdrDelay), and
+// under its Screens subkey the screen each game was on last time.
+
+impl Data {
+    /// A whole-number setting; None while it was never set (or is no number).
+    pub fn read_int(&self, name: &str) -> Option<i32> {
+        registry::read_int(self.settings_key, name)
+    }
+
+    /// False if Windows wouldn't store it.
+    pub fn write_int(&self, name: &str, value: i32) -> bool {
+        registry::write_int(self.settings_key, name, value)
+    }
+
+    /// game → the screen (\\.\DISPLAY2) it was on last time.
+    pub fn read_screens(&self) -> HashMap<String, String> {
+        let screens = registry::read_texts(&format!(r"{}\Screens", self.settings_key));
+        screens.into_iter().filter(|(_, screen)| !screen.is_empty()).collect()
+    }
+
+    pub fn write_screen(&self, game: &str, screen: &str) {
+        registry::write_text(&format!(r"{}\Screens", self.settings_key), game, screen);
+    }
+}
+
+#[cfg(windows)]
+mod registry {
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    /// An open key under HKEY_CURRENT_USER, closed when it goes.
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from RegOpenKeyExW or RegCreateKeyExW and is closed once, here.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn open(path: &str) -> Option<Key> {
+        let mut key = HKEY::default();
+        // SAFETY: the path is a NUL-ended string that lives for the call; `key` is filled in on success.
+        let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_QUERY_VALUE, &mut key) };
+        (opened == ERROR_SUCCESS).then_some(Key(key))
+    }
+
+    fn create(path: &str) -> Option<Key> {
+        let mut key = HKEY::default();
+        // SAFETY: as in `open`; no class, no security attributes, and the disposition isn't asked for.
+        let made = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(path),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        (made == ERROR_SUCCESS).then_some(Key(key))
+    }
+
+    // Why: the C# app takes a value only if it `is int`, which .NET gives for a REG_DWORD and nothing else.
+    pub fn read_int(path: &str, name: &str) -> Option<i32> {
+        let key = open(path)?;
+        let (mut kind, mut value, mut size) = (REG_VALUE_TYPE(0), [0u8; 4], 4u32);
+        // SAFETY: `value` is the four bytes `size` says it is; all three out-pointers outlive the call.
+        let read = unsafe {
+            RegQueryValueExW(
+                key.0,
+                &HSTRING::from(name),
+                None,
+                Some(&mut kind),
+                Some(value.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        (read == ERROR_SUCCESS && kind == REG_DWORD && size == 4).then(|| i32::from_le_bytes(value))
+    }
+
+    pub fn write_int(path: &str, name: &str, value: i32) -> bool {
+        let Some(key) = create(path) else { return false };
+        // SAFETY: the name and the four bytes live for the call.
+        unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes())) == ERROR_SUCCESS }
+    }
+
+    /// Every text value of a key. One too long to be a game's exe or a screen's name is passed over.
+    pub fn read_texts(path: &str) -> Vec<(String, String)> {
+        let mut texts = Vec::new();
+        let Some(key) = open(path) else { return texts };
+        for index in 0.. {
+            let (mut name, mut data) = ([0u16; 260], [0u16; 64]);
+            let (mut name_len, mut kind, mut size) = (name.len() as u32, 0u32, size_of_val(&data) as u32);
+            // SAFETY: each buffer is as long as the length passed with it, and all of them outlive the call.
+            let read = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    Some(&mut kind),
+                    Some(data.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            };
+            if read == ERROR_MORE_DATA {
+                continue;
+            }
+            if read != ERROR_SUCCESS {
+                break; // no more values
+            }
+            if kind == REG_SZ.0 {
+                let text = &data[..(size as usize / 2).min(data.len())];
+                let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+                texts.push((
+                    String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())]),
+                    String::from_utf16_lossy(&text[..end]),
+                ));
+            }
+        }
+        texts
+    }
+
+    pub fn write_text(path: &str, name: &str, text: &str) {
+        let Some(key) = create(path) else { return };
+        let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        // SAFETY: the name and the bytes (UTF-16 with its closing NUL) live for the call. A failure costs only a
+        // remembered screen.
+        let _ = unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, REG_SZ, Some(&bytes)) };
+    }
+}
+
+/// There is no registry elsewhere: the checks get one of their own, per thread, so they can run side by side.
+#[cfg(not(windows))]
+mod registry {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    type Values<T> = RefCell<HashMap<(String, String), T>>;
+    thread_local! {
+        static INTS: Values<i32> = RefCell::default();
+        static TEXTS: Values<String> = RefCell::default();
+    }
+
+    pub fn read_int(path: &str, name: &str) -> Option<i32> {
+        INTS.with_borrow(|ints| ints.get(&(path.to_string(), name.to_string())).copied())
+    }
+
+    pub fn write_int(path: &str, name: &str, value: i32) -> bool {
+        INTS.with_borrow_mut(|ints| ints.insert((path.to_string(), name.to_string()), value));
+        true
+    }
+
+    pub fn read_texts(path: &str) -> Vec<(String, String)> {
+        TEXTS.with_borrow(|texts| {
+            let of_key = texts.iter().filter(|((key, _), _)| key == path);
+            of_key.map(|((_, name), text)| (name.clone(), text.clone())).collect()
+        })
+    }
+
+    pub fn write_text(path: &str, name: &str, text: &str) {
+        TEXTS.with_borrow_mut(|texts| texts.insert((path.to_string(), name.to_string()), text.to_string()));
+    }
 }
 
 #[cfg(test)]
