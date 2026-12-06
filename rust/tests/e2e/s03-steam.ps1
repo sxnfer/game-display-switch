@@ -67,7 +67,9 @@ Stop-Hard $cs
 Remove-Item $csKey -Recurse -Force -ErrorAction SilentlyContinue
 $rust | Set-Content (Join-Path $Out 's03a.rust.display.log'); $csLines | Set-Content (Join-Path $Out 's03a.cs.display.log')
 
-$later = @('startup-revert')
+# Lines only the resolution slice writes are left out of the comparison: its start-up revert, and the C# build's
+# "revert -> nothing to put back (no mode of ours)" after a settle.
+$later = @('startup-revert', 'revert')
 $from = { param($l) $i = 0; for (; $i -lt $l.Count; $i++) { if ($l[$i] -match ' steam-running ') { break } }; if ($i -lt $l.Count) { $l[$i..($l.Count - 1)] } else { @() } }
 $sr = @(Get-Shape (& $from $rust) $later); $sc = @(Get-Shape (& $from $csLines) $later)
 $names = { param($s) ($s | ForEach-Object { ($_ -split ' ')[0] }) -join ' ' }
@@ -80,7 +82,7 @@ $vr = @(& $pick $rust); $vc = @(& $pick $csLines)
 Check 's3.A3' (($vr -join "`n") -eq ($vc -join "`n") -and $vr.Count -ge 7) 'the steam-running, steam-window, steam-timeout and launch lines are the same text in both builds' "Rust: $($vr -join ' ## ') |||| C#: $($vc -join ' ## ')"
 $span = { param($l) $a = $l | Where-Object { $_ -match ' steam-prelaunch ' } | Select-Object -Last 1; $b = $l | Where-Object { $_ -match ' steam-timeout ' } | Select-Object -Last 1; if ($a -and $b) { [math]::Round(((Get-Time $b) - (Get-Time $a)).TotalSeconds, 2) } else { -1 } }
 Check 's3.3a' ([math]::Abs((& $span $rust) - 60) -le 1 -and -not $rustErr) 'no game after Play: the wait ends 60 s (within 1 s) after Play, and nothing is in error.log' "Rust: $(& $span $rust) s; C#: $(& $span $csLines) s; error.log: $rustErr"
-$after = { param($l) $i = 0; for (; $i -lt $l.Count; $i++) { if ($l[$i] -match ' steam-timeout ') { break } }; (@($l[$i..($l.Count - 1)] | ForEach-Object { ($_ -split ' ')[2] }) -join ' ') }
+$after = { param($l) $i = 0; for (; $i -lt $l.Count; $i++) { if ($l[$i] -match ' steam-timeout ') { break } }; (@($l[$i..($l.Count - 1)] | ForEach-Object { ($_ -split ' ')[2] } | Where-Object { $later -notcontains $_ }) -join ' ') }
 Check 's3.3b' ((& $after $rust) -eq (& $after $csLines)) 'what follows the timeout is the same in both (settle at once, no further wait)' "Rust: $(& $after $rust) || C#: $(& $after $csLines)"
 
 # --- B. With a made-up HDR display: Play switches before any process ------------------------------------------------
