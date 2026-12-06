@@ -96,7 +96,7 @@ $n = (Trace-Lines).Count; Post $toggle 0 0; Start-Sleep -Milliseconds 100; Post 
 Check 'u3.2b' (($after -contains 'hidden') -and -not ($after -match '^shown ') -and -not (Flyout-Window).Visible) 'a toggle hides it, and a second toggle 0.1 s later does not reopen it' ($after -join ' | ')
 Start-Sleep -Milliseconds 400
 # --- 4. Keys -----------------------------------------------------------------------------------------------------------------
-[void](Click (Find-Item 'tab:settings')); Post $toggle 0 0; Start-Sleep -Milliseconds 700
+Post $toggle 0 0; Start-Sleep -Milliseconds 900; [void](Click (Find-Item 'tab:settings')); Post $toggle 0 0; Start-Sleep -Milliseconds 900
 $n = (Trace-Lines).Count; Post $sync 5 0; Start-Sleep -Milliseconds 300; Post $toggle 0 0; Start-Sleep -Milliseconds 900; $after = New-Lines $n
 Check 'u3.2e' ([bool]($after -match '^shown .* tab=settings$')) 'with no game running it opens on the tab used last' ($after -join ' | ')
 $n = (Trace-Lines).Count; Key 0x09; Key 0x09; $after = New-Lines $n
