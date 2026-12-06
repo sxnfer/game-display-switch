@@ -20,6 +20,7 @@ mod hdr;
 mod scan;
 mod switchlog;
 mod tray;
+mod updater;
 
 #[cfg(test)]
 mod prop;
