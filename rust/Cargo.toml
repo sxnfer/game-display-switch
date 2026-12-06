@@ -1,0 +1,29 @@
+[package]
+name = "hdrswitch"
+version = "0.0.0" # not the app's version: that is HDRSWITCH_VERSION at build time (see build.rs)
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "HdrSwitch"
+path = "src/main.rs"
+
+# One feature per line, sorted: several branches add to this list, and sorted lines merge cleanly.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

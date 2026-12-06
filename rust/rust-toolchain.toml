@@ -1,0 +1,5 @@
+# The same compiler and lints on every machine and on CI: a newer clippy adds lints, and CI treats them as errors.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
