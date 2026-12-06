@@ -21,6 +21,7 @@ mod scan;
 mod steam;
 mod switchlog;
 mod tray;
+mod ui;
 mod updater;
 
 #[cfg(test)]
