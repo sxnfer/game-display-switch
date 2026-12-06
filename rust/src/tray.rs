@@ -1,5 +1,6 @@
-//! The tray icon: the app's mark, its tooltip, and until the flyout is ported a one-item menu, Exit. The icon's
-//! pixels and the tooltip's text are plain code; the window that owns the icon is Windows' own business.
+//! The tray icon: the app's mark, its tooltip and notifications, and until the flyout is ported a one-item menu,
+//! Exit. Its hidden window is also where the engine's timers tick and where Windows and other threads leave word
+//! for it. The icon's pixels and the tooltip's text are plain code; the window is Windows' own business.
 
 /// Amber means HDR everywhere; grey is SDR. (red, green, blue)
 const AMBER: [u8; 3] = [255, 170, 0];
@@ -101,37 +102,64 @@ pub fn tooltip(version: &str, status: &str) -> String {
     kept + "…"
 }
 
+// What other threads and Windows' own notices tell the UI thread: posted to the icon's window as one message, so
+// the engine hears of them between two pieces of its work and never in the middle of one.
+/// A watched game's process ended (the value is its process id).
+pub const EXITED: usize = 1;
+/// A list in the data folder was saved.
+pub const FILES_CHANGED: usize = 2;
+pub const DISPLAY_CHANGED: usize = 3;
+/// The PC sleeps, wakes or changes its power source (the value is Windows' PBT_ number).
+pub const POWER: usize = 4;
+/// The session was locked, unlocked, connected … (the value is Windows' WTS_ number).
+pub const SESSION: usize = 5;
+
 #[cfg(windows)]
-pub use win::{create, remove_icon, run};
+pub use win::{create, kill_timer, notify, post, register_hotkey, remove_icon, run, set_timer, show};
 
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
+    use std::sync::{Mutex, PoisonError};
 
+    use crate::engine;
     use windows::core::w;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+    use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_H};
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-        GetMessageW, GetSystemMetrics, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
-        MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_ENDSESSION,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        TrackPopupMenu, HICON, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+        WM_WTSSESSION_CHANGE, WNDCLASSW,
     };
 
     /// What the icon sends its window when the mouse does something on it.
     const FROM_ICON: u32 = WM_APP + 1;
+    /// `post`'s message: one of the codes above, and its value.
+    const POSTED: u32 = WM_APP + 2;
     const ICON_ID: u32 = 1;
     const EXIT: usize = 1;
+    const HOTKEY_ID: i32 = 1;
 
-    // The window and its icon, for the calls that come from elsewhere: last_chance on any thread, and Explorer
+    // The window and its icons, for the calls that come from elsewhere: last_chance on any thread, and Explorer
     // starting again. Handles are plain numbers to Windows; they are never read as pointers here.
     static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    static ICON: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ICON_OFF: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ICON_ON: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TEST_PANIC: AtomicU32 = AtomicU32::new(0);
+    static TEST_COMMAND: AtomicU32 = AtomicU32::new(0);
+    // What the icon shows now: for the icon put back when Explorer starts again, and so only a change is sent on.
+    static HDR_ON: AtomicBool = AtomicBool::new(false);
+    static TIP: Mutex<String> = Mutex::new(String::new());
 
     /// Makes the hidden window that owns the icon and puts the icon in the tray. The app runs on without an icon
     /// when there is no taskbar to put it in (Explorer isn't running yet, or never will on a build machine): it is
@@ -152,11 +180,12 @@ mod win {
             TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
             if app.data.test {
                 TEST_PANIC.store(RegisterWindowMessageW(w!("HdrSwitch.TestPanic")), Relaxed);
+                TEST_COMMAND.store(RegisterWindowMessageW(w!("HdrSwitch.TestCommand")), Relaxed);
             }
             // A top-level window that is never shown, not a message-only one: only top-level windows are told that
-            // the taskbar was created and that the session is ending.
+            // the taskbar was created, that the display changed and that the session is ending.
             let (style, ex_style) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
-            CreateWindowExW(
+            let window = CreateWindowExW(
                 ex_style,
                 w!("HdrSwitch.Tray"),
                 w!("Display Switch"),
@@ -170,7 +199,10 @@ mod win {
                 Some(instance),
                 None,
             )
-            .expect("the tray icon's window")
+            .expect("the tray icon's window");
+            // Lock, unlock and the like are only told to a window that asks. Without them only a log line is lost.
+            let _ = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+            window
         };
         WINDOW.store(window.0, Relaxed);
 
@@ -179,32 +211,45 @@ mod win {
             size if size > 0 => size as usize,
             _ => 16,
         };
-        let pixels = super::icon_pixels(size, false);
-        let mask = super::icon_mask(&pixels, size);
-        // SAFETY: both buffers hold `size` rows of the layout CreateIcon is told (1 and 32 bits a pixel, rows
-        // filled to 16 bits), and it copies them before it returns.
-        match unsafe { CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()) } {
-            Ok(icon) => ICON.store(icon.0, Relaxed),
-            Err(e) => app.guard.error("Couldn't make the tray icon", &e.to_string()),
+        for (on, icon) in [(false, &ICON_OFF), (true, &ICON_ON)] {
+            let pixels = super::icon_pixels(size, on);
+            let mask = super::icon_mask(&pixels, size);
+            // SAFETY: both buffers hold `size` rows of the layout CreateIcon is told (1 and 32 bits a pixel, rows
+            // filled to 16 bits), and it copies them before it returns.
+            match unsafe { CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()) } {
+                Ok(made) => icon.store(made.0, Relaxed),
+                Err(e) => app.guard.error("Couldn't make the tray icon", &e.to_string()),
+            }
         }
+        // What UpdateTray shows with no game running and HDR off, until the engine says what is so.
+        *TIP.lock().unwrap_or_else(PoisonError::into_inner) = super::tooltip(crate::VERSION, "Waiting for a game");
         add_icon();
     }
 
+    fn window() -> HWND {
+        HWND(WINDOW.load(Relaxed))
+    }
+
+    /// Copies text into one of the icon's fixed fields, cut so that the zero after it stays.
+    fn put(field: &mut [u16], text: &str) {
+        let room = field.len() - 1;
+        for (to, from) in field[..room].iter_mut().zip(text.encode_utf16()) {
+            *to = from;
+        }
+    }
+
     fn icon_data() -> NOTIFYICONDATAW {
+        let icon = if HDR_ON.load(Relaxed) { &ICON_ON } else { &ICON_OFF };
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: HWND(WINDOW.load(Relaxed)),
+            hWnd: window(),
             uID: ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: FROM_ICON,
-            hIcon: HICON(ICON.load(Relaxed)),
+            hIcon: HICON(icon.load(Relaxed)),
             ..Default::default()
         };
-        // What UpdateTray shows with no game running and HDR off. At most 63 units, so the zero after it stays.
-        let tip = super::tooltip(crate::VERSION, "Waiting for a game");
-        for (to, from) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
-            *to = from;
-        }
+        put(&mut data.szTip, &TIP.lock().unwrap_or_else(PoisonError::into_inner));
         data
     }
 
@@ -217,6 +262,54 @@ mod win {
     pub fn remove_icon() {
         // SAFETY: the struct is whole and lives for the call; Windows finds the icon by its window and id.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data()) };
+    }
+
+    /// The icon (amber while HDR is on somewhere) and its tooltip. Explorer is only told of a change.
+    pub fn show(on: bool, tip: &str) {
+        {
+            let mut shown = TIP.lock().unwrap_or_else(PoisonError::into_inner);
+            if HDR_ON.swap(on, Relaxed) == on && *shown == tip {
+                return;
+            }
+            *shown = tip.to_string();
+        }
+        // SAFETY: the struct is whole and lives for the call.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon_data()) };
+    }
+
+    /// A notification from the icon, as the C# app's ShowBalloonTip(3000, "Display Switch", text, None).
+    pub fn notify(text: &str) {
+        let mut data = icon_data();
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_NONE;
+        data.Anonymous.uTimeout = 3000;
+        put(&mut data.szInfoTitle, "Display Switch");
+        put(&mut data.szInfo, text);
+        // SAFETY: the struct is whole and lives for the call. Without a tray there is nobody to tell.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    /// Starts one of the engine's timers, or gives a running one a new length. It ticks until `kill_timer`.
+    pub fn set_timer(id: usize, ms: u32) {
+        // SAFETY: the window is this thread's; with no callback the tick comes to it as WM_TIMER.
+        unsafe { SetTimer(Some(window()), id, ms, None) };
+    }
+
+    pub fn kill_timer(id: usize) {
+        // SAFETY: as above. A timer that isn't running is no error here.
+        let _ = unsafe { KillTimer(Some(window()), id) };
+    }
+
+    /// Tells the UI thread something, from any thread: it hears of it when it next has nothing to do.
+    pub fn post(code: usize, value: isize) {
+        // SAFETY: posting takes plain numbers; a window that is gone (the app is closing) just fails the call.
+        let _ = unsafe { PostMessageW(Some(window()), POSTED, WPARAM(code), LPARAM(value)) };
+    }
+
+    /// Ctrl+Alt+H pauses and resumes. False if another program has the combination already.
+    pub fn register_hotkey() -> bool {
+        // SAFETY: the window is this thread's; Windows takes the registration away again when the window goes.
+        unsafe { RegisterHotKey(Some(window()), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_H.0)) }.is_ok()
     }
 
     /// Hands out messages until the app exits.
@@ -241,6 +334,28 @@ mod win {
             // WM_QUERYENDSESSION is left to Windows, which answers yes: another app may still cancel the shutdown.
             // Once the session does end, the process is killed soon after this returns: everything goes back now.
             WM_ENDSESSION if wparam.0 != 0 => crate::exit(),
+            WM_TIMER => {
+                engine::with(|e| e.on_timer(wparam.0));
+            }
+            WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => {
+                engine::with(|e| e.set_paused(!e.paused));
+            }
+            POSTED => {
+                engine::with(|e| e.posted(wparam.0, lparam.0));
+            }
+            // Windows sends these three, sometimes from inside a call the engine itself is making (switching HDR
+            // changes the display): they are put in the queue, and Windows gets the answer it would get anyway.
+            WM_DISPLAYCHANGE | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+                let code = match message {
+                    WM_DISPLAYCHANGE => super::DISPLAY_CHANGED,
+                    WM_POWERBROADCAST => super::POWER,
+                    _ => super::SESSION,
+                };
+                post(code, wparam.0 as isize);
+                // SAFETY: the arguments are the ones Windows gave this window procedure.
+                return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            }
+            FROM_ICON if lparam.0 as u32 == WM_LBUTTONUP => crate::flyout_toggle(),
             FROM_ICON if lparam.0 as u32 == WM_RBUTTONUP => menu(window),
             // Explorer started again: the tray is new and has no icons in it.
             _ if message == TASKBAR_CREATED.load(Relaxed) && message != 0 => add_icon(),
@@ -252,6 +367,8 @@ mod win {
                     std::thread::spawn(|| panic!("a test's error on another thread"));
                 }
             },
+            // Also only in a test run: what the flyout will do, without a flyout (see engine::test_command).
+            _ if message == TEST_COMMAND.load(Relaxed) && message != 0 => engine::test_command(crate::app(), wparam.0, lparam.0),
             // SAFETY: the arguments are the ones Windows gave this window procedure.
             _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
@@ -277,6 +394,47 @@ mod win {
         if chosen.0 as usize == EXIT {
             crate::exit();
         }
+    }
+}
+
+// ---- elsewhere than Windows: what the engine asked the tray for, kept for the checks to look at ----
+
+#[cfg(not(windows))]
+pub use sim::{kill_timer, notify, register_hotkey, set_timer, show};
+
+#[cfg(not(windows))]
+pub mod sim {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        /// The icon is amber, and its tooltip.
+        pub static SHOWN: RefCell<(bool, String)> = RefCell::default();
+        pub static NOTIFIED: RefCell<Vec<String>> = RefCell::default();
+        /// The timers that tick: id → milliseconds.
+        pub static TIMERS: RefCell<BTreeMap<usize, u32>> = RefCell::default();
+        /// Another program has Ctrl+Alt+H.
+        pub static HOTKEY_TAKEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn show(on: bool, tip: &str) {
+        SHOWN.set((on, tip.to_string()));
+    }
+
+    pub fn notify(text: &str) {
+        NOTIFIED.with_borrow_mut(|said| said.push(text.to_string()));
+    }
+
+    pub fn set_timer(id: usize, ms: u32) {
+        TIMERS.with_borrow_mut(|timers| timers.insert(id, ms));
+    }
+
+    pub fn kill_timer(id: usize) {
+        TIMERS.with_borrow_mut(|timers| timers.remove(&id));
+    }
+
+    pub fn register_hotkey() -> bool {
+        !HOTKEY_TAKEN.get()
     }
 }
 
