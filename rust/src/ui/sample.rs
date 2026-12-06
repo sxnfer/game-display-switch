@@ -2,7 +2,10 @@
 //! games and six states of the app. The checks here hold the model to what the C# flyout shows for it, and the
 //! drawing's pictures are made from it later.
 
-use crate::contract::{ActiveMode, AppInfo, Display, Game, Live, Mode, Settings, Snapshot, Update, UpdateStep};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+
+use crate::contract::{fits, ActiveMode, AppInfo, Command, Display, Game, Host, Live, Mode, Settings, Snapshot, Update, UpdateStep};
 
 const DISPLAY: &str = r"\\.\DISPLAY1";
 const SCREEN: &str = "LG 27GR95QE";
@@ -141,6 +144,113 @@ pub fn sample(state: &str) -> Snapshot {
         notice: None,
         windows_sdr_level: Some(20),
     }
+}
+
+// ---- the sample as a host: `--flyout-sample` and the flyout's checks ----
+//
+// The flyout's commands change the sample in memory, as the engine would change its state, and the next snapshot
+// shows that. No engine, no files written, no registry: only what the flyout sees.
+
+thread_local! {
+    /// The sample the host serves, and when it was made: the countdown runs on from there.
+    static HELD: RefCell<(Snapshot, Instant)> = RefCell::new((Snapshot::default(), Instant::now()));
+    static EXIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Serves this snapshot from now on.
+pub fn hold(snap: Snapshot) {
+    HELD.set((snap, Instant::now()));
+}
+
+/// A `Host` over the held sample.
+pub fn host() -> Host {
+    Host {
+        snapshot: held,
+        send: apply_held,
+        programs: sample_programs,
+    }
+}
+
+/// Exit was sent: the sample run ends.
+pub fn exit_asked() -> bool {
+    EXIT.get()
+}
+
+fn held() -> Snapshot {
+    HELD.with_borrow(|(snap, since)| {
+        let mut snap = snap.clone();
+        let gone = i32::try_from(since.elapsed().as_millis()).unwrap_or(i32::MAX);
+        if let Some(left) = &mut snap.live.grace_left_ms {
+            *left = left.saturating_sub(gone).max(0);
+        }
+        snap
+    })
+}
+
+fn apply_held(cmd: Command) {
+    if HELD.with_borrow_mut(|(snap, _)| apply(snap, &cmd)) {
+        EXIT.set(true);
+    }
+}
+
+/// The sample's files in this folder (`HDRSWITCH_DATA` in a test run), so what opens them finds them there.
+pub fn in_dir(snap: &mut Snapshot, dir: &str) {
+    let file = |name: &str| std::path::Path::new(dir).join(name).to_string_lossy().into_owned();
+    let app = &mut snap.app;
+    app.data_dir = dir.to_string();
+    app.games_file = file("games.txt");
+    app.resolutions_file = file("resolutions.txt");
+    app.brightness_file = file("brightness.txt");
+    app.switch_log_file = file("display.log");
+}
+
+/// What the engine would do with a command, done to the sample. True: Exit.
+pub fn apply(snap: &mut Snapshot, cmd: &Command) -> bool {
+    match cmd {
+        Command::SetPaused(on) => snap.live.paused = *on,
+        Command::SetSdrWhileRecording(on) => snap.settings.sdr_while_recording = *on,
+        Command::SetDelay(secs) => snap.settings.delay_secs = *secs,
+        Command::SetStartWithWindows(on) => snap.settings.start_with_windows = *on,
+        Command::ScanForGames => snap.scanning = true,
+        Command::InstallUpdate => {
+            if let Some(u) = &mut snap.update {
+                u.step = UpdateStep::Downloading;
+            }
+        }
+        Command::Exit => return true,
+        Command::SetGameHdr { exe, on } => game(snap, exe).hdr = *on,
+        Command::SetBrightness { exe, level } => game(snap, exe).brightness = *level,
+        Command::SetArea { exe, mode } => {
+            let g = game(snap, exe);
+            g.area = *mode;
+            // A stretch only lives inside its area (`StretchOf`).
+            g.stretch = g.stretch.filter(|s| mode.is_some_and(|a| fits(*s, a)));
+        }
+        Command::SetStretch { exe, mode } => {
+            let g = game(snap, exe);
+            g.stretch = mode.filter(|s| g.area.is_some_and(|a| fits(*s, a)));
+        }
+    }
+    false
+}
+
+/// The library's game, or a program added by hand under its exe's name, as `DisplayName` gives it.
+fn game<'a>(snap: &'a mut Snapshot, exe: &str) -> &'a mut Game {
+    let i = match snap.games.iter().position(|g| g.exe == exe) {
+        Some(i) => i,
+        None => {
+            let display = snap.displays.iter().find(|d| d.primary).map_or(String::new(), |d| d.gdi.clone());
+            snap.games.push(Game {
+                exe: exe.to_string(),
+                name: format!("{exe}.exe"),
+                label: "added by hand".to_string(),
+                display,
+                ..Game::default()
+            });
+            snap.games.len() - 1
+        }
+    };
+    &mut snap.games[i]
 }
 
 #[cfg(test)]
@@ -857,6 +967,93 @@ pub mod tests {
                 }
                 None
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_checks {
+    use super::*;
+
+    fn game<'a>(snap: &'a Snapshot, exe: &str) -> &'a Game {
+        snap.games.iter().find(|g| g.exe == exe).unwrap()
+    }
+
+    #[test]
+    fn the_sample_host_does_to_the_sample_what_the_engine_would_do_to_its_state() {
+        let mut s = sample("idle");
+        assert!(!apply(&mut s, &Command::SetPaused(true)) && s.live.paused);
+        apply(&mut s, &Command::SetDelay(30));
+        apply(&mut s, &Command::SetSdrWhileRecording(true));
+        apply(&mut s, &Command::SetStartWithWindows(false));
+        let settings = &s.settings;
+        assert_eq!(
+            (30, true, false),
+            (settings.delay_secs, settings.sdr_while_recording, settings.start_with_windows)
+        );
+        apply(&mut s, &Command::ScanForGames);
+        apply(&mut s, &Command::InstallUpdate);
+        assert!(s.scanning && s.update.as_ref().unwrap().step == UpdateStep::Downloading);
+
+        let add = |exe: &str| Command::SetGameHdr {
+            exe: exe.to_string(),
+            on: true,
+        };
+        apply(&mut s, &add("discord"));
+        let added = game(&s, "discord");
+        assert_eq!(
+            ("discord.exe", "added by hand", true),
+            (added.name.as_str(), added.label.as_str(), added.hdr)
+        );
+
+        // A stretch lives only inside its area: switching the area off takes it along.
+        let off = |exe: &str| Command::SetArea {
+            exe: exe.to_string(),
+            mode: None,
+        };
+        assert!(game(&s, "valorant").stretch.is_some());
+        apply(&mut s, &off("valorant"));
+        assert_eq!((None, None), (game(&s, "valorant").area, game(&s, "valorant").stretch));
+        let wide = Command::SetStretch {
+            exe: "cs2".to_string(),
+            mode: Some(mode(2560, 1440, 0)),
+        };
+        apply(&mut s, &wide);
+        assert_eq!(None, game(&s, "cs2").stretch, "wider than the area: no stretch");
+        apply(
+            &mut s,
+            &Command::SetBrightness {
+                exe: "cs2".to_string(),
+                level: None,
+            },
+        );
+        assert_eq!(None, game(&s, "cs2").brightness);
+        assert!(apply(&mut s, &Command::Exit), "Exit ends the run");
+    }
+
+    #[test]
+    fn the_held_sample_counts_its_countdown_down_and_its_files_are_in_the_data_folder() {
+        hold(sample("grace"));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let left = (host().snapshot)().live.grace_left_ms.unwrap();
+        assert!((1000..1975).contains(&left), "2000 ms less the time since: {left}");
+        (host().send)(Command::SetPaused(true));
+        assert!(
+            (host().snapshot)().live.paused && !exit_asked(),
+            "a command changes what the next snapshot says"
+        );
+
+        let mut s = sample("idle");
+        in_dir(&mut s, "D");
+        let file = |name: &str| std::path::Path::new("D").join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            (file("games.txt"), file("brightness.txt"), file("display.log"), "D"),
+            (
+                s.app.games_file,
+                s.app.brightness_file,
+                s.app.switch_log_file,
+                s.app.data_dir.as_str()
+            )
         );
     }
 }

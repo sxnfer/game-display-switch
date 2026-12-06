@@ -27,20 +27,25 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP,
 };
 
+use std::collections::HashMap;
+
 use super::colour::{caution_fill, fade, mix, over, Colour, Palette, SCREEN, SCREEN_LINE, SCREEN_STRIPE, WHITE};
 use super::games::{brightness_desc, brightness_nits, brightness_text, slider_fraction, step_brightness};
 use super::layout::{Align, Bg, Draw, Font, Ink, Item, Layout, Look, View};
 use super::live::NO_VALUE;
 use super::panel::Rect;
+use super::roll::RollText;
 use super::shape::{arc, corners, ellipse, icon, inset, lines, rect_f, round, Mark, Path, Seg};
 use super::sizes::RectF;
 
 /// What a frame shows beyond the layout: whether Windows draws the window's corners and border (Windows 11), how
-/// visible the scroll bar is (0…1), and how far round the spinners are (0…1).
-pub struct Frame {
+/// visible the scroll bar is (0…1), how far round the spinners are (0…1), and the text that is rolling to a new
+/// value, by name (`flyout::roll_texts`); text that isn't rolling is drawn as it is in the layout.
+pub struct Frame<'a> {
     pub win11: bool,
     pub thumb: f64,
     pub turn: f64,
+    pub rolls: Option<&'a HashMap<String, RollText>>,
 }
 
 /// The fonts and stroke styles at one scale. A window makes its own and replaces it when its monitor's scale
@@ -235,6 +240,7 @@ impl Painter {
             p,
             k: self.k,
             turn: frame.turn,
+            rolls: frame.rolls,
             searching: view.focus.as_deref() == Some("search"),
         };
         for it in layout.items.iter().filter(|it| !it.scrolls) {
@@ -295,6 +301,7 @@ struct Canvas<'a> {
     p: &'a Palette,
     k: f32,
     turn: f64,
+    rolls: Option<&'a HashMap<String, RollText>>,
     searching: bool, // the keyboard is in the search box
 }
 
@@ -435,6 +442,40 @@ impl Canvas<'_> {
             self.rt
                 .DrawTextLayout(point(r.x as f32, r.y as f32), &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
+    }
+
+    /// A line of text that may be rolling to a new value under this name: while it rolls, each character where
+    /// it is on its way, fading towards the colour under it (and its fainter trailing copy, the motion blur); at
+    /// rest, the text as `text` draws it.
+    fn rolled(&self, name: &str, s: &str, font: Font, (c, under): (Colour, Colour), r: Rect, align: Align) {
+        let Some(roll) = self.rolls.and_then(|m| m.get(name)).filter(|roll| roll.moving()) else {
+            return self.text(s, font, c, r, align);
+        };
+        let (c, under) = (over(c, self.p.surface), over(under, self.p.surface));
+        let w = roll.width();
+        let x = match align {
+            Align::Right => r.right() as f32 - w,
+            Align::Centre => r.x as f32 + (r.width as f32 - w) / 2.0,
+            _ => r.x as f32,
+        };
+        let line_h = self.painter.measure("Ag", font, 0).1;
+        let y = r.y as f32 + (r.height - line_h) as f32 / 2.0;
+        self.clip(rf(r));
+        roll.draw(x, y, line_h as f32, &mut |ch, gx, gy, alpha, smear| {
+            let ch = ch.to_string();
+            let cell = rect(
+                gx.round() as i32,
+                gy.round() as i32,
+                self.painter.measure(&ch, font, 0).0 + 2,
+                line_h,
+            );
+            if smear != 0.0 {
+                let trail = rect(cell.x, cell.y + smear.round() as i32, cell.width, cell.height);
+                self.text(&ch, font, mix(under, c, alpha * 0.35), trail, Align::Left);
+            }
+            self.text(&ch, font, mix(under, c, alpha), cell, Align::Left);
+        });
+        self.unclip();
     }
 
     // ---- shapes ----
@@ -743,8 +784,8 @@ impl Canvas<'_> {
                 notice_h,
             } => {
                 let x = rc.x + s(4);
-                self.text(title, Font::Title, t1, rect(x, rc.y, *text_w, s(28)), Align::Left);
-                self.text(sub, caption, t2, rect(x, rc.y + s(28), *text_w, s(16)), Align::Left);
+                self.rolled("title", title, Font::Title, (t1, sbg), rect(x, rc.y, *text_w, s(28)), Align::Left);
+                self.rolled("sub", sub, caption, (t2, sbg), rect(x, rc.y + s(28), *text_w, s(16)), Align::Left);
                 if let Some(notice) = notice {
                     self.text(notice, caption, t2, rect(x, rc.y + s(50), *text_w, *notice_h), Align::Wrap);
                 }
@@ -838,7 +879,8 @@ impl Canvas<'_> {
                 );
                 // The state in words too, as Windows' own settings do: a switch alone doesn't say which side is on.
                 let words = rect(tg.x as i32 - s(12) - state_w, rc.y, *state_w, rc.height);
-                self.text(state, Font::Body, p.ink(p.text1, card), words, Align::Right);
+                let name = it.key.as_deref().unwrap_or("");
+                self.rolled(name, state, Font::Body, (p.ink(p.text1, card), card), words, Align::Right);
                 self.toggle(tg, lk, card);
             }
             Draw::Row {
@@ -881,7 +923,10 @@ impl Canvas<'_> {
                     Ink::Text2 => p.text2,
                     Ink::Text3 => p.text3,
                 };
-                self.text(text, *font, p.ink(token, self.bg(*on)), rc, *align);
+                // The footer's line rolls (the games counted, the file named).
+                let (fg, under) = (p.ink(token, self.bg(*on)), self.bg(*on));
+                let name = if *on == Bg::Foot { "foot" } else { "" };
+                self.rolled(name, text, *font, (fg, under), rc, *align);
             }
             Draw::Update { label, on } => self.update_button(rc, lk, self.bg(*on), label),
             Draw::BackGames => {
@@ -1215,7 +1260,14 @@ impl Canvas<'_> {
             f64::from(b),
         );
         let tx = (x + b * (spin + gap)).round_ties_even() as i32;
-        self.text(label, Font::Strong, fg, rect(tx, rc.y, text_w + 1, rc.height), Align::Left);
+        self.rolled(
+            "update",
+            label,
+            Font::Strong,
+            (fg, under),
+            rect(tx, rc.y, text_w + 1, rc.height),
+            Align::Left,
+        );
     }
 
     /// Windows' focus visual round the item the keyboard is on: an outer 2 px ring in FocusOuter and an inner

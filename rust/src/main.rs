@@ -142,6 +142,10 @@ fn main() {
     if args.iter().any(|a| a == "--render-flyout") {
         std::process::exit(ui::render(&args));
     }
+    // Only the flyout, over made-up state, for tests that click it (ui/window.rs). No lock, no icon, no engine.
+    if args.iter().any(|a| a == "--flyout-sample") {
+        std::process::exit(ui::flyout_sample(&args));
+    }
 
     // --updated: started by the old version during an update. Wait for it to exit instead of giving up.
     let patience = if std::env::args_os().any(|a| a == "--updated") { 15000 } else { 0 };
