@@ -111,3 +111,37 @@ function Stop-AllCopies { Get-Process HdrSwitch -ErrorAction SilentlyContinue | 
 function Save-Results([string]$name) {
     $Results | ForEach-Object { "{0}`t{1}`t{2}`t{3}" -f $(if ($_.Ok) { 'ok' } else { 'FAIL' }), $_.Id, $_.What, $_.Evidence } | Set-Content (Join-Path $Out "$name.tsv") -Encoding utf8
 }
+
+# A stand-in game: a windowless exe that sleeps for the seconds given as its argument. Built once with the C#
+# compiler that ships with PowerShell; named as the benchmark's dummy game.
+function Get-DummyGame {
+    $exe = Join-Path $Out 'dsbench-game.exe'
+    if (-not (Test-Path $exe)) {
+        Add-Type -OutputAssembly $exe -OutputType WindowsApplication -TypeDefinition 'public static class G { public static void Main(string[] a) { System.Threading.Thread.Sleep(1000 * (a.Length > 0 ? int.Parse(a[0]) : 5)); } }'
+    }
+    $exe
+}
+
+# What a log says, without what differs from run to run: each line as its name, its keys in order and its outcome,
+# with numbers masked. Two builds that decide the same things in the same order give the same list.
+function Get-Shape([string[]]$lines, [string[]]$dropNames = @()) {
+    foreach ($l in $lines) {
+        if ($l -notmatch '^\S+ \S+ (\S+)(.*)$') { continue }
+        $name = $Matches[1]; $rest = $Matches[2]
+        if ($dropNames -contains $name) { continue }
+        $outcome = ''
+        $i = $rest.IndexOf(' -> ')
+        if ($i -ge 0) { $outcome = ' -> ' + ($rest.Substring($i + 4) -replace '\d+', 'N'); $rest = $rest.Substring(0, $i) }
+        $keys = [regex]::Matches($rest, '(?:^| )([A-Za-z][A-Za-z0-9]*)=(?:"[^"]*"|\S*)') | ForEach-Object { $_.Groups[1].Value }
+        "$name [$($keys -join ' ')]$outcome"
+    }
+}
+
+function Get-Time([string]$line) { [datetime]::ParseExact($line.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', $null) }
+
+function Start-Game([int]$seconds) { $g = Start-Process (Get-DummyGame) -ArgumentList $seconds -PassThru; $null = $g.Handle; $g }
+function Post-Tray([System.Diagnostics.Process]$p, [uint32]$msg, [int]$w = 0, [int]$l = 0) {
+    $t = Get-Windows $p.Id | Where-Object { $_.Class -eq 'HdrSwitch.Tray' } | Select-Object -First 1
+    [void][E2E.Win]::PostMessageW($t.Hwnd, $msg, [IntPtr]$w, [IntPtr]$l)
+}
+function Stop-Games { Get-Process dsbench-game -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill(); [void]$_.WaitForExit(3000) } catch {} } }
