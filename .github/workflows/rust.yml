@@ -51,3 +51,31 @@ jobs:
             rust/target/release/HdrSwitch.exe
             rust/tests/e2e/out/
           retention-days: 7
+
+  # The side-by-side measurement (rust/bench/compare.ps1). Only for the benchmark slice's own pull requests: the
+  # full run takes about two hours. rust/bench/mode says which: "quick" (a trial) or "full".
+  bench:
+    if: startsWith(github.head_ref, 'claude/rust-s10-bench')
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build the Rust app
+        working-directory: rust
+        run: cargo build --release
+      - name: Build the C# app
+        shell: cmd
+        run: call build.cmd
+      - name: Measure
+        shell: pwsh
+        run: |
+          if ((Get-Content rust/bench/mode -Raw).Trim() -eq 'full') { ./rust/bench/compare.ps1 } else { ./rust/bench/compare.ps1 -Quick }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-results
+          path: rust/bench/RESULTS*.md
+          retention-days: 30
