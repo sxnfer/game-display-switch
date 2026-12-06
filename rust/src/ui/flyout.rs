@@ -142,6 +142,7 @@ pub struct Flyout {
     pub trace: Vec<String>,
     /// How many times it was laid out: the window writes the items again when this moves.
     pub rebuilds: u64,
+    traced_scroll: i32, // the scroll the trace last showed: a scroll that settles elsewhere is written down
 }
 
 impl Flyout {
@@ -203,6 +204,7 @@ impl Flyout {
             launches: Vec::new(),
             trace: Vec::new(),
             rebuilds: 0,
+            traced_scroll: 0,
         }
     }
 
@@ -220,6 +222,7 @@ impl Flyout {
         self.measure = measure;
     }
 
+    #[cfg(test)]
     pub fn closing(&self) -> bool {
         self.closing
     }
@@ -289,6 +292,16 @@ impl Flyout {
         let tab = format!("{:?}", self.view.tab).to_lowercase();
         self.trace
             .push(format!("shown {} {} {} {} tab={tab}", at.x, at.y, at.width, at.height));
+        let motion = if motion::reduced() { "reduced" } else { "full" };
+        self.trace.push(format!("motion {motion}"));
+    }
+
+    /// Another window took the foreground: it slides away, as the C# form's `OnDeactivate` does.
+    pub fn deactivated(&mut self) {
+        if self.visible && !self.closing {
+            self.trace.push("deactivated".to_string());
+            self.dismiss(false);
+        }
     }
 
     /// Closes it: sliding out, or at once (at_once) when something else is about to take the screen.
@@ -500,6 +513,7 @@ impl Flyout {
             self.last_view = name;
         }
         self.rebuilds += 1;
+        self.traced_scroll = self.layout.scroll;
     }
 
     /// What is showing, for the trace.
@@ -652,6 +666,11 @@ impl Flyout {
             self.view.scroll = s;
             self.set_hover(self.hit(self.mouse)); // another row is under the mouse now
         }
+        if !self.scroll_to.moving() && self.layout.scroll != self.traced_scroll {
+            // Once it rests, not every frame: a test reads where the rows are now from `scroll` and the items.
+            self.traced_scroll = self.layout.scroll;
+            self.trace.push(format!("scroll {}", self.layout.scroll));
+        }
         moving
     }
 
@@ -748,6 +767,9 @@ impl Flyout {
     /// A key went down. False: not one of the flyout's.
     pub fn key(&mut self, key: Key, ctrl: bool, shift: bool) -> bool {
         use Key::*;
+        if !self.visible {
+            return false; // hidden, it takes no input: a key posted to its window does nothing
+        }
         let plain = !ctrl && !shift;
         let slider = self.on_slider();
         match key {
@@ -822,7 +844,7 @@ impl Flyout {
 
     /// A character typed: on the games list it goes into the search, wherever the keyboard is on it.
     pub fn typed(&mut self, c: char) {
-        if !self.searching() || c.is_control() || (c == ' ' && !self.on_search()) {
+        if !self.visible || !self.searching() || c.is_control() || (c == ' ' && !self.on_search()) {
             return;
         }
         let text = format!("{}{c}", self.view.search);
@@ -1132,6 +1154,9 @@ impl Flyout {
     }
 
     pub fn mouse_move(&mut self, p: (i32, i32)) {
+        if !self.visible {
+            return;
+        }
         if self.keyboard && p != self.last_mouse {
             self.keyboard = false; // the mouse took over: no ring
         }
@@ -1149,6 +1174,9 @@ impl Flyout {
     }
 
     pub fn mouse_down(&mut self, p: (i32, i32)) {
+        if !self.visible {
+            return;
+        }
         self.mouse = p;
         self.pressed = self.hit(p);
         if self.pressed.is_some_and(|i| self.layout.items[i].slider.is_some()) {
@@ -1160,6 +1188,9 @@ impl Flyout {
     }
 
     pub fn mouse_up(&mut self, p: (i32, i32)) {
+        if !self.visible {
+            return; // a click posted to the hidden window (after a close, or a panic) sends nothing
+        }
         self.mouse = p;
         if self.dragging {
             self.dragging = false;
@@ -1180,7 +1211,7 @@ impl Flyout {
     /// The wheel turned by delta (120 a notch) over p; lines: Windows' "lines to scroll" (-1: a screen).
     pub fn wheel(&mut self, p: (i32, i32), delta: i32, lines: i32) {
         let clip = self.shown().list_clip;
-        if self.layout.scroll_max == 0 || self.closing || !contains(clip, p) {
+        if !self.visible || self.layout.scroll_max == 0 || self.closing || !contains(clip, p) {
             return;
         }
         // In proportion to the turn: a notch moves a set distance, a touchpad's many small deltas add up to the
@@ -1374,6 +1405,58 @@ mod tests {
             (at.x + 36, at.y),
             "at scale 1.5: 18 px in, 36 px to slide"
         );
+    }
+
+    #[test]
+    fn hidden_it_takes_no_click_key_wheel_or_typing() {
+        let mut f = opened("idle");
+        click(&mut f, "tab:games");
+        let (p, pause) = (centre(&f, "row:valorant"), centre(&f, "tab:settings"));
+        f.dismiss(true);
+        f.trace.clear();
+        // What a test (or anything) posts to the hidden window: a click where a row and a tab were, keys, the
+        // wheel and typing.
+        f.mouse_move(p);
+        f.mouse_down(p);
+        f.mouse_up(p);
+        f.mouse_down(pause);
+        f.mouse_up(pause);
+        for key in [Key::Enter, Key::Space, Key::Tab, Key::Right, Key::Escape, Key::Back] {
+            assert!(!f.key(key, false, false), "{key:?} is not the hidden flyout's");
+        }
+        f.key(Key::Tab, true, false);
+        f.typed('v');
+        f.wheel(p, -120, 3);
+        assert!(f.trace.is_empty(), "nothing sent, opened or changed: {:?}", f.trace);
+        assert!(f.launches.is_empty() && !f.visible && f.next_tick().is_none());
+        assert_eq!(("", Tab::Games, None), (f.view.search.as_str(), f.view.tab, f.view.page.as_deref()));
+    }
+
+    #[test]
+    fn losing_the_foreground_and_the_motion_setting_are_in_the_trace() {
+        let mut f = opened("running");
+        let opening: Vec<&str> = f.trace.iter().map(String::as_str).filter(|l| l.starts_with("motion")).collect();
+        assert_eq!(vec!["motion full"], opening, "once per open, on its own line");
+        f.trace.clear();
+        f.deactivated();
+        assert_eq!(Some("deactivated"), f.trace.first().map(String::as_str));
+        assert!(f.closing(), "it slides away");
+        f.trace.clear();
+        f.deactivated();
+        assert!(f.trace.is_empty(), "already closing: said once");
+        settle(&mut f);
+        f.deactivated();
+        assert!(
+            !f.visible && !f.trace.contains(&"deactivated".to_string()),
+            "hidden: nothing to close"
+        );
+
+        motion::set_reduced(true);
+        f.now += 1.0;
+        f.trace.clear();
+        f.toggle();
+        motion::set_reduced(false);
+        assert!(f.trace.contains(&"motion reduced".to_string()), "{:?}", f.trace);
     }
 
     #[test]
@@ -1706,10 +1789,20 @@ mod tests {
         assert!(f.layout.scroll_max > 0, "ten games don't fit");
         let p = (clip.x + 20, clip.y + 10);
         f.mouse_move(p);
+        f.trace.clear();
         f.wheel(p, -120, 3);
         settle(&mut f);
         let step = wheel_step(3, row, clip.height / row);
         assert_eq!(step.min(f.layout.scroll_max), f.layout.scroll, "a notch: half a row per line");
+        let scrolls: Vec<&String> = f.trace.iter().filter(|l| l.starts_with("scroll ")).collect();
+        assert_eq!(
+            vec![&format!("scroll {}", f.layout.scroll)],
+            scrolls,
+            "the trace says where it came to rest, once, not every frame"
+        );
+        let dumped = crate::ui::render::dump(&f.shown());
+        let out = dumped.lines().filter(|l| l.ends_with("\tout")).count();
+        assert!(out > 0, "a row scrolled above the list is marked out: {dumped}");
         let under = f.hover.and_then(|i| f.layout.items[i].key.clone());
         assert_eq!(
             f.hit(p).and_then(|i| f.layout.items[i].key.clone()),

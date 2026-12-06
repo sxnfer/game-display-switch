@@ -69,11 +69,14 @@ pub fn dress(snap: &mut Snapshot, args: &[String]) {
     snap.notice = arg(args, "--notice").map(String::from);
 }
 
-/// The layout as numbers, one line per item: key, x, y, width, height (where it is on the panel), role, and what
-/// it is called.
+/// The layout as numbers, one line per item: key, x, y, width, height (where it is on the panel), role, what it
+/// is called, and `in`, or `out` for a list row scrolled wholly out of the list (a click there doesn't reach it).
 pub fn dump(layout: &Layout) -> String {
     let line = |it: &super::layout::Item| {
         let r = layout.on_screen(it);
+        let c = layout.list_clip;
+        let seen = !it.scrolls || (r.y < c.bottom() && r.bottom() > c.y && r.x < c.right() && r.right() > c.x);
+        let place = if seen { "in" } else { "out" };
         let role = match it.role {
             Role::Button if it.key.is_none() && it.click.is_none() => "paint", // a background: nothing to press
             Role::Button => "button",
@@ -88,7 +91,7 @@ pub fn dump(layout: &Layout) -> String {
             it.key.as_deref().unwrap_or(""),
             it.name.as_deref().or(it.tip.as_deref()).unwrap_or(""),
         );
-        format!("{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\r\n", r.x, r.y, r.width, r.height)
+        format!("{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\t{place}\r\n", r.x, r.y, r.width, r.height)
     };
     layout.items.iter().map(line).collect()
 }

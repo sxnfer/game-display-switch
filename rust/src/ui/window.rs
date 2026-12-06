@@ -41,14 +41,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETWHEELSCROLLLINES, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, MSG,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::colour::{self, Palette};
@@ -99,6 +99,59 @@ struct Window {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    /// What Windows said while the state was in use (a message sent from inside `after`, such as the deactivation
+    /// SetWindowPos or SetForegroundWindow can cause): handled as soon as it is free, never dropped.
+    static LATER: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A message that changes what the flyout should do, whenever it arrives.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Event {
+    Deactivated, // another window took the foreground
+    Close,       // Alt+F4
+    Motion,      // Windows' "Animation effects" changed
+    Screen,      // the working area or the displays changed
+    Colours,     // light or dark mode, the accent colour, high contrast, the theme
+}
+
+/// The event a message is, if it is one.
+fn event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Event> {
+    match msg {
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => Some(Event::Deactivated),
+        WM_CLOSE => Some(Event::Close),
+        WM_SETTINGCHANGE => {
+            // SAFETY: with WM_SETTINGCHANGE, lParam is null or a string Windows keeps alive for the message.
+            let area = (lparam.0 != 0).then(|| unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default());
+            let what = wparam.0 as u32;
+            if what == SPI_SETCLIENTAREAANIMATION.0 {
+                Some(Event::Motion)
+            } else if what == SPI_SETWORKAREA.0 {
+                Some(Event::Screen)
+            } else if what == SPI_SETHIGHCONTRAST.0 || area.as_deref() == Some("ImmersiveColorSet") {
+                Some(Event::Colours)
+            } else {
+                None
+            }
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED | WM_SYSCOLORCHANGE | WM_THEMECHANGED => Some(Event::Colours),
+        WM_DISPLAYCHANGE => Some(Event::Screen),
+        _ => None,
+    }
+}
+
+/// Windows' "Animation effects" setting, read now.
+fn read_motion() {
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the local.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    motion::set_reduced(read.is_ok() && !on.as_bool());
 }
 
 /// Seconds since the flyout started: the time the springs and the countdown run on.
@@ -261,6 +314,16 @@ fn with<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
             start_program(&launch);
         }
     }
+    // What arrived while the state was in use, in the order it came.
+    while let Some(e) = LATER.with(|q| {
+        let mut q = q.borrow_mut();
+        (!q.is_empty()).then(|| q.remove(0))
+    }) {
+        with(|w| {
+            w.on(e, true);
+            w.dirty = true;
+        });
+    }
     Some(result)
 }
 
@@ -285,17 +348,7 @@ impl Window {
     /// Before it opens: Windows' animation setting, its colours, and the monitor under the mouse with its scale
     /// and fonts.
     fn before_open(&mut self) {
-        let mut on = windows::core::BOOL(1);
-        // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the local.
-        let read = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some(&mut on as *mut _ as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        motion::set_reduced(read.is_ok() && !on.as_bool());
+        read_motion();
         if self.theme.is_none() {
             self.palette = colour::load();
         }
@@ -383,7 +436,10 @@ impl Window {
                 let flags = if was { SWP_NOZORDER | SWP_NOACTIVATE } else { SWP_SHOWWINDOW };
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), at.x, at.y, at.width, at.height, flags);
                 if !was {
-                    let _ = SetForegroundWindow(hwnd);
+                    // As the C# Open: Activate and SetForegroundWindow, once, no retry. Refused (another app holds
+                    // the foreground lock), the flyout shows without the foreground, and only a toggle closes it.
+                    let foreground = SetForegroundWindow(hwnd).as_bool();
+                    self.flyout.trace.push(format!("foreground {foreground}"));
                 }
                 let resized = self.placed.is_none_or(|p| (p.width, p.height) != (at.width, at.height));
                 if let (true, Some(target)) = (resized, &self.target) {
@@ -496,7 +552,8 @@ impl Window {
             return;
         };
         let mut text: String = lines.iter().map(|l| format!("{l}\r\n")).collect();
-        if self.flyout.rebuilds != self.rebuilds {
+        let scrolled = lines.iter().any(|l| l.starts_with("scroll "));
+        if self.flyout.rebuilds != self.rebuilds || scrolled {
             self.rebuilds = self.flyout.rebuilds;
             let items = format!("{file}.items");
             if let Err(e) = std::fs::write(&items, dump(&self.flyout.shown())) {
@@ -577,7 +634,34 @@ impl Window {
         self.flyout.restyle();
     }
 
+    /// An event, now or after the state came free (deferred).
+    fn on(&mut self, e: Event, deferred: bool) {
+        match e {
+            Event::Deactivated => {
+                // Sent while it was opening, and it has the foreground again since: nothing to close.
+                // SAFETY: no arguments.
+                if deferred && unsafe { GetForegroundWindow() } == self.hwnd {
+                    return;
+                }
+                self.flyout.deactivated();
+            }
+            // Alt+F4: it closes, as the form would, but the window stays for the next open.
+            Event::Close => self.flyout.dismiss(true),
+            Event::Motion => read_motion(),
+            Event::Screen => {
+                self.read_monitor();
+                self.flyout.restyle();
+            }
+            Event::Colours => self.restyle(), // high contrast, the light or dark mode, or the accent colour
+        }
+    }
+
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if let Some(e) = event(msg, wparam, lparam) {
+            self.on(e, false);
+            // The activation goes on to Windows too, which gives the keyboard focus with it.
+            return (msg != WM_ACTIVATE).then_some(LRESULT(0));
+        }
         let point = || ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
         match msg {
             WM_PAINT => {
@@ -608,13 +692,6 @@ impl Window {
                 self.last_tick = self.flyout.now;
                 self.flyout.tick(dt);
             }
-            WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && self.flyout.visible && !self.flyout.closing() {
-                    self.flyout.dismiss(false);
-                }
-            }
-            // Alt+F4: it closes, as the form would, but the window stays for the next open.
-            WM_CLOSE => self.flyout.dismiss(true),
             WM_KEYDOWN => {
                 let key = match VIRTUAL_KEY(wparam.0 as u16) {
                     VK_ESCAPE => Key::Escape,
@@ -703,39 +780,10 @@ impl Window {
                 let lines = if lines == u32::MAX { -1 } else { lines.min(1000) as i32 };
                 self.flyout.wheel((at.x, at.y), delta, lines);
             }
-            WM_SETTINGCHANGE => {
-                // SAFETY: with WM_SETTINGCHANGE, lParam is null or a string Windows keeps alive for the message.
-                let area = (lparam.0 != 0).then(|| unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default());
-                let what = wparam.0 as u32;
-                if what == SPI_SETCLIENTAREAANIMATION.0 {
-                    let mut on = windows::core::BOOL(1);
-                    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the local.
-                    let read = unsafe {
-                        SystemParametersInfoW(
-                            SPI_GETCLIENTAREAANIMATION,
-                            0,
-                            Some(&mut on as *mut _ as *mut c_void),
-                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                        )
-                    };
-                    motion::set_reduced(read.is_ok() && !on.as_bool());
-                } else if what == SPI_SETWORKAREA.0 {
-                    self.read_monitor();
-                    self.flyout.restyle();
-                } else if what == SPI_SETHIGHCONTRAST.0 || area.as_deref() == Some("ImmersiveColorSet") {
-                    self.restyle(); // high contrast, the light or dark mode, or the accent colour
-                }
-            }
-            WM_DWMCOLORIZATIONCOLORCHANGED | WM_SYSCOLORCHANGE | WM_THEMECHANGED => self.restyle(),
-            WM_DPICHANGED => {
-                self.scale(f32::from((wparam.0 & 0xFFFF) as u16) / 96.0);
-                self.read_monitor();
-                self.flyout.restyle();
-            }
-            WM_DISPLAYCHANGE => {
-                self.read_monitor();
-                self.flyout.restyle();
-            }
+            // The C# flyout has no WM_DPICHANGED handling, and WinForms on .NET Framework without the DpiAwareness
+            // config key leaves it to DefWindowProc, which neither moves nor sizes the window: it keeps the scale it
+            // opened with, where it placed itself, until the next open reads the monitor's scale again.
+            WM_DPICHANGED => return None,
             _ => return None,
         }
         Some(LRESULT(0))
@@ -747,6 +795,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     let handled = crate::carry_on(|| {
         if let Some(r) = test_message(msg, wparam) {
             return r;
+        }
+        if WINDOW.with(|cell| cell.try_borrow_mut().is_err()) {
+            // Sent while the state is in use: what matters is kept for when it is free, not lost.
+            let e = event(msg, wparam, lparam)?;
+            LATER.with(|q| {
+                let mut q = q.borrow_mut();
+                if q.last() != Some(&e) {
+                    q.push(e);
+                }
+            });
+            // WM_CLOSE to Windows would destroy the window; the activation goes on to Windows as always.
+            return (msg == WM_CLOSE).then_some(LRESULT(0));
         }
         with(|w| {
             let handled = w.handle(msg, wparam, lparam);
