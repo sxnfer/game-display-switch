@@ -297,34 +297,51 @@ pub fn stop() {
 /// Runs work on the window's state at this moment, then shows what it changed and starts what it opened. Called
 /// again from inside (a message Windows sends while the state is in use) it does nothing.
 fn with<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
+    let (mut work, mut result) = (Some(work), None);
+    run(&mut |w| result = work.take().map(|work| work(w)));
+    drain();
+    result
+}
+
+/// `with`'s part that isn't generic: the work, then what it changed. False: the state was in use, or there is no
+/// window. (Not generic, so `drain` can call it without making a new copy of `with` for every closure.)
+fn run(work: &mut dyn FnMut(&mut Window)) -> bool {
     let done = WINDOW.with(|cell| {
         let mut state = cell.try_borrow_mut().ok()?;
         let w = state.as_mut()?;
         let was = w.flyout.visible;
         w.flyout.now = seconds();
-        let result = work(w);
+        work(w);
         let launches = w.after(was);
         let quiet = w.test.as_ref().is_some_and(|t| t.trace.is_some());
-        Some((result, launches, quiet))
-    })?;
-    let (result, launches, quiet) = done;
+        Some((launches, quiet))
+    });
+    let Some((launches, quiet)) = done else { return false };
     // Outside the state: starting a program can pump messages.
     for launch in launches {
         if !quiet {
             start_program(&launch);
         }
     }
-    // What arrived while the state was in use, in the order it came.
+    true
+}
+
+/// What arrived while the state was in use, in the order it came, including what arrives while this runs.
+fn drain() {
     while let Some(e) = LATER.with(|q| {
         let mut q = q.borrow_mut();
         (!q.is_empty()).then(|| q.remove(0))
     }) {
-        with(|w| {
+        let handled = run(&mut |w| {
             w.on(e, true);
             w.dirty = true;
         });
+        if !handled {
+            // In use again (drained from inside a message): put back for the outer call, which drains after.
+            LATER.with(|q| q.borrow_mut().insert(0, e));
+            return;
+        }
     }
-    Some(result)
 }
 
 /// Starts Notepad, Explorer, or the log as Windows opens it. A failure goes to error.log, as the C# app's does.
