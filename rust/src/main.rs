@@ -16,6 +16,7 @@ mod games;
 mod guard;
 mod switchlog;
 mod tray;
+mod ui;
 
 #[cfg(test)]
 mod prop;
