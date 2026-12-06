@@ -1,7 +1,7 @@
 //! Display Switch (formerly HDR Switch): a tiny tray app. Windows HDR turns on while a game from your list runs
 //! and goes back to SDR a few seconds after it closes. This is the Rust rewrite, so far its core: one copy at a
-//! time, the data folder, games.txt, the two logs, the tray icon, and the switch itself (engine.rs). The flyout,
-//! Steam's Play, the game scan, recorders, resolutions and brightness are still to come.
+//! time, the data folder, games.txt, the two logs, the tray icon, the switch itself (engine.rs) and Steam's Play
+//! (steam.rs). The flyout, the game scan, recorders, resolutions and brightness are still to come.
 //!
 //! Plain logic (parsing, log lines, the icon's pixels) builds on every platform so its checks run anywhere;
 //! everything that calls Windows is behind `cfg(windows)`.
@@ -18,6 +18,7 @@ mod games;
 mod guard;
 mod hdr;
 mod scan;
+mod steam;
 mod switchlog;
 mod tray;
 

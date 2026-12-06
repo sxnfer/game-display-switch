@@ -113,6 +113,8 @@ pub const DISPLAY_CHANGED: usize = 3;
 pub const POWER: usize = 4;
 /// The session was locked, unlocked, connected … (the value is Windows' WTS_ number).
 pub const SESSION: usize = 5;
+/// Steam marked a game as running: Play was pressed (the value is Steam's app id).
+pub const STEAM_STARTED: usize = 6;
 
 #[cfg(windows)]
 pub use win::{create, kill_timer, notify, post, register_hotkey, remove_icon, run, set_timer, show};
