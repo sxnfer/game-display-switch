@@ -84,6 +84,7 @@ function Measure-Run($side) {
     # Detection: the stand-in game starts -> the build's hdr-on line (written at the HDR call, switched or skipped).
     $lat = @()
     for ($i = 1; $i -le $Starts; $i++) {
+        Start-Sleep -Milliseconds (Get-Random -Maximum 1000)   # so a start does not fall in step with the build's look
         $g = Start-Process $game -ArgumentList 2 -PassThru; $null = $g.Handle
         $on = Wait-Line $side.Log ' hdr-on ' $i 10 | Select-Object -Last 1
         if ($on) { $lat += ((Time-Of $on) - $g.StartTime).TotalMilliseconds }
@@ -159,13 +160,15 @@ $md.Add("- C# build: the C# sources as of commit ``$csCommit``, built by ``build
 $md.Add("- Idle windows: $IdleSeconds s each; memory, handles and threads read $MemoryAt s in; $((Get-Process).Count) processes running on the machine"); $md.Add('')
 $md.Add('| Measure | C# | Rust | Unit | Rust compared with C# |'); $md.Add('| --- | ---: | ---: | --- | --- |')
 $detail = [System.Collections.Generic.List[string]]::new()
-foreach ($g in ($rows | Group-Object Metric, Unit)) {
+$order = @($rows | ForEach-Object { "$($_.Metric)|$($_.Unit)" } | Select-Object -Unique)
+foreach ($g in ($rows | Group-Object { "$($_.Metric)|$($_.Unit)" } | Sort-Object { [array]::IndexOf($order, $_.Name) })) {
     $c = @($g.Group | Where-Object Build -eq 'C#' | ForEach-Object Value); $r = @($g.Group | Where-Object Build -eq 'Rust' | ForEach-Object Value)
     $mc = Median $c; $mr = Median $r; $first = $g.Group[0]
     $verdict = if ([double]::IsNaN($mc) -or [double]::IsNaN($mr)) { 'n/a' } elseif ($mc -eq $mr) { 'the same' } elseif ($mc -eq 0 -or $mr -eq 0) { if (($mr -lt $mc) -eq $first.Lower) { 'better' } else { '**worse**' } } else {
         $ratio = if ($mr -lt $mc) { $mc / $mr } else { $mr / $mc }
+        if ($ratio -lt 1.05) { $ratio = 0 }
         $word = if (($mr -lt $mc) -eq $first.Lower) { 'better' } else { '**worse**' }
-        "$word, $('{0:N1}' -f $ratio)x" }
+        if ($ratio -eq 0) { 'about the same (within 5 %)' } else { "$word, $('{0:N1}' -f $ratio)x" } }
     $md.Add("| $($first.Metric) | $(& $fmt $mc) | $(& $fmt $mr) | $($first.Unit) | $verdict |")
     $detail.Add("| $($first.Metric) | $(($c | ForEach-Object { & $fmt $_ }) -join ' / ') | $(($r | ForEach-Object { & $fmt $_ }) -join ' / ') | $($first.Unit) |")
 }
