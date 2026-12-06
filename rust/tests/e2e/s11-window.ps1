@@ -98,7 +98,7 @@ Start-Sleep -Milliseconds 400
 # --- 4. Keys -----------------------------------------------------------------------------------------------------------------
 [void](Click (Find-Item 'tab:settings')); Post $toggle 0 0; Start-Sleep -Milliseconds 700
 $n = (Trace-Lines).Count; Post $sync 5 0; Start-Sleep -Milliseconds 300; Post $toggle 0 0; Start-Sleep -Milliseconds 900; $after = New-Lines $n
-Check 'u3.2e' ($after -match '^shown .* tab=settings$') 'with no game running it opens on the tab used last' ($after -join ' | ')
+Check 'u3.2e' ([bool]($after -match '^shown .* tab=settings$')) 'with no game running it opens on the tab used last' ($after -join ' | ')
 $n = (Trace-Lines).Count; Key 0x09; Key 0x09; $after = New-Lines $n
 $focus = @($after | Where-Object { $_ -match '^focus ' })
 Check 'u3.4a' ($focus.Count -eq 2 -and $focus[0] -ne $focus[1]) 'Tab moves the focus from item to item' ($after -join ' | ')
