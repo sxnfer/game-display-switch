@@ -1,0 +1,368 @@
+//! The tray icon: the app's mark, its tooltip, and until the flyout is ported a one-item menu, Exit. The icon's
+//! pixels and the tooltip's text are plain code; the window that owns the icon is Windows' own business.
+
+/// Amber means HDR everywhere; grey is SDR. (red, green, blue)
+const AMBER: [u8; 3] = [255, 170, 0];
+const GREY: [u8; 3] = [142, 142, 147];
+
+/// The icon at `size` pixels a side, top row first, four bytes a pixel: blue, green, red, alpha (not multiplied
+/// in). The mark is a rounded square with an H on it, amber with a black H while HDR is on, grey with a white H in
+/// SDR. The H is three whole-pixel bars rather than a letter from a font, so it is as crisp at 16 px as at 20, 24
+/// and 32.
+///
+/// The square's corners are the "continuous" ones the C# app draws (Theme.Round): one Bézier per corner that
+/// starts 1.28 radii out, with a radius of 0.3 of the side. Its edge is smoothed by counting how much of each pixel
+/// the shape covers, which is close to GDI+'s smoothing but not the same numbers.
+pub fn icon_pixels(size: usize, on: bool) -> Vec<u8> {
+    let (fill, bars) = if on { (AMBER, [0, 0, 0]) } else { (GREY, [255, 255, 255]) };
+    let side = size as f64;
+    let reach = (side * 0.3 * 1.28).min(side / 2.0); // where a corner's curve starts, measured from the corner
+    let handle = reach * 0.2766;
+    let inside = |x: f64, y: f64| {
+        // The four corners are the same curve: fold the point into the top left one.
+        let (u, v) = (x.min(side - x), y.min(side - y));
+        if u >= reach || v >= reach {
+            return true;
+        }
+        // The curve runs from (0, reach) to (reach, 0) and its x only grows: find where it passes u, compare v.
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..24 {
+            let t: f64 = (lo + hi) / 2.0;
+            if 3.0 * (1.0 - t) * t * t * handle + t * t * t * reach < u {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        v >= (1.0 - lo).powi(3) * reach + 3.0 * (1.0 - lo).powi(2) * lo * handle
+    };
+
+    let mut pixels = vec![0u8; size * size * 4];
+    let mut set = |x: usize, y: usize, colour: [u8; 3], alpha: u8| {
+        if x < size && y < size {
+            pixels[(y * size + x) * 4..][..4].copy_from_slice(&[colour[2], colour[1], colour[0], alpha]);
+        }
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let covered = (0..16)
+                .filter(|i| inside(x as f64 + (i % 4) as f64 / 4.0 + 0.125, y as f64 + (i / 4) as f64 / 4.0 + 0.125))
+                .count();
+            if covered > 0 {
+                set(x, y, fill, (covered * 255 / 16) as u8);
+            }
+        }
+    }
+    // The bars: two uprights and the bar between them, in whole pixels.
+    let thick = ((side / 8.0 + 0.5) as usize).max(2);
+    let (margin, top) = ((side * 0.25 + 0.5) as usize, (side * 0.22 + 0.5) as usize);
+    let mut bar = |left: usize, top: usize, width: usize, height: usize| {
+        for y in top..top + height {
+            for x in left..left + width {
+                set(x, y, bars, 255);
+            }
+        }
+    };
+    bar(margin, top, thick, size.saturating_sub(2 * top));
+    bar(size.saturating_sub(margin + thick), top, thick, size.saturating_sub(2 * top));
+    bar(margin, size.saturating_sub(thick) / 2, size.saturating_sub(2 * margin), thick);
+    pixels
+}
+
+/// The icon's mask for Windows: a bit per pixel, set where the pixel shows what is behind the icon, each row
+/// filled up to a whole 16 bits.
+pub fn icon_mask(pixels: &[u8], size: usize) -> Vec<u8> {
+    let row = size.div_ceil(16) * 2;
+    let mut mask = vec![0u8; row * size];
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        if pixel[3] == 0 {
+            mask[i / size * row + i % size / 8] |= 0x80 >> (i % size % 8);
+        }
+    }
+    mask
+}
+
+/// The tooltip: the app's name and version, and under it what the app is doing.
+// Why: the C# app cuts the text at 63 UTF-16 units (62 and "…"), the limit of .NET's NotifyIcon.Text. Here a
+// character outside the BMP is never cut in half.
+pub fn tooltip(version: &str, status: &str) -> String {
+    let text = format!("Display Switch {version}\n{status}");
+    if text.encode_utf16().count() <= 63 {
+        return text;
+    }
+    let mut units = 0;
+    let kept: String = text
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 62
+        })
+        .collect();
+    kept + "…"
+}
+
+#[cfg(windows)]
+pub use win::{create, remove_icon, run};
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
+
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
+        GetMessageW, GetSystemMetrics, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+        MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_ENDSESSION,
+        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    };
+
+    /// What the icon sends its window when the mouse does something on it.
+    const FROM_ICON: u32 = WM_APP + 1;
+    const ICON_ID: u32 = 1;
+    const EXIT: usize = 1;
+
+    // The window and its icon, for the calls that come from elsewhere: last_chance on any thread, and Explorer
+    // starting again. Handles are plain numbers to Windows; they are never read as pointers here.
+    static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ICON: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static TEST_PANIC: AtomicU32 = AtomicU32::new(0);
+
+    /// Makes the hidden window that owns the icon and puts the icon in the tray. The app runs on without an icon
+    /// when there is no taskbar to put it in (Explorer isn't running yet, or never will on a build machine): it is
+    /// added when the taskbar says it is there.
+    pub fn create() {
+        let app = crate::app();
+        // SAFETY: plain calls with constant strings and a class struct that lives until RegisterClassW returns;
+        // `window_proc` is a function for the whole life of the process.
+        let window = unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None).expect("this exe's module handle").into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: w!("HdrSwitch.Tray"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+            if app.data.test {
+                TEST_PANIC.store(RegisterWindowMessageW(w!("HdrSwitch.TestPanic")), Relaxed);
+            }
+            // A top-level window that is never shown, not a message-only one: only top-level windows are told that
+            // the taskbar was created and that the session is ending.
+            let (style, ex_style) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+            CreateWindowExW(
+                ex_style,
+                w!("HdrSwitch.Tray"),
+                w!("Display Switch"),
+                style,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("the tray icon's window")
+        };
+        WINDOW.store(window.0, Relaxed);
+
+        // SAFETY: GetSystemMetrics takes a constant.
+        let size = match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+            size if size > 0 => size as usize,
+            _ => 16,
+        };
+        let pixels = super::icon_pixels(size, false);
+        let mask = super::icon_mask(&pixels, size);
+        // SAFETY: both buffers hold `size` rows of the layout CreateIcon is told (1 and 32 bits a pixel, rows
+        // filled to 16 bits), and it copies them before it returns.
+        match unsafe { CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()) } {
+            Ok(icon) => ICON.store(icon.0, Relaxed),
+            Err(e) => app.guard.error("Couldn't make the tray icon", &e.to_string()),
+        }
+        add_icon();
+    }
+
+    fn icon_data() -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(WINDOW.load(Relaxed)),
+            uID: ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: FROM_ICON,
+            hIcon: HICON(ICON.load(Relaxed)),
+            ..Default::default()
+        };
+        // What UpdateTray shows with no game running and HDR off. At most 63 units, so the zero after it stays.
+        let tip = super::tooltip(crate::VERSION, "Waiting for a game");
+        for (to, from) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *to = from;
+        }
+        data
+    }
+
+    fn add_icon() {
+        // SAFETY: the struct is whole and lives for the call. A failure is no error: see `create`.
+        let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &icon_data()) };
+    }
+
+    /// Takes the icon out of the tray, from any thread. Without it a dead app's icon stays until the mouse passes.
+    pub fn remove_icon() {
+        // SAFETY: the struct is whole and lives for the call; Windows finds the icon by its window and id.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data()) };
+    }
+
+    /// Hands out messages until the app exits.
+    pub fn run() {
+        let mut message = MSG::default();
+        // GetMessageW answers 0 for WM_QUIT and -1 for an error; either ends the loop.
+        // SAFETY: `message` is a whole MSG for GetMessageW to fill in.
+        while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+            // SAFETY: `message` is the one GetMessageW just filled in.
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+
+    unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // A panic must never unwind into Windows: it is caught here and logged, and the app carries on.
+        crate::carry_on(|| handle(window, message, wparam, lparam)).unwrap_or(LRESULT(0))
+    }
+
+    fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match message {
+            WM_CLOSE => crate::exit(),
+            // WM_QUERYENDSESSION is left to Windows, which answers yes: another app may still cancel the shutdown.
+            // Once the session does end, the process is killed soon after this returns: everything goes back now.
+            WM_ENDSESSION if wparam.0 != 0 => crate::exit(),
+            FROM_ICON if lparam.0 as u32 == WM_RBUTTONUP => menu(window),
+            // Explorer started again: the tray is new and has no icons in it.
+            _ if message == TASKBAR_CREATED.load(Relaxed) && message != 0 => add_icon(),
+            // For the end-to-end tests, and only in a test run: an error where the app must carry on (0), or on
+            // another thread, where it must put things back and close.
+            _ if message == TEST_PANIC.load(Relaxed) && message != 0 => match wparam.0 {
+                0 => panic!("a test's error on the UI thread"),
+                _ => {
+                    std::thread::spawn(|| panic!("a test's error on another thread"));
+                }
+            },
+            // SAFETY: the arguments are the ones Windows gave this window procedure.
+            _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        }
+        LRESULT(0)
+    }
+
+    /// The right-click menu: Exit. It goes when the flyout arrives.
+    fn menu(window: HWND) {
+        // SAFETY: the menu is made, used and destroyed here; `at` outlives GetCursorPos; `window` is this thread's.
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("Exit"));
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            // A tray menu only closes on a click elsewhere if its window is the foreground one, and only lets go
+            // of the mouse afterwards if another message follows: both from Microsoft's notes on TrackPopupMenu.
+            let _ = SetForegroundWindow(window);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, window, None);
+            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            chosen
+        };
+        if chosen.0 as usize == EXIT {
+            crate::exit();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (red, green, blue, alpha) of one pixel.
+    fn at(pixels: &[u8], size: usize, x: usize, y: usize) -> [u8; 4] {
+        let p = &pixels[(y * size + x) * 4..][..4];
+        [p[2], p[1], p[0], p[3]]
+    }
+
+    #[test]
+    fn icon_is_a_rounded_square_with_an_h() {
+        let off = icon_pixels(16, false);
+        assert_eq!(16 * 16 * 4, off.len(), "four bytes a pixel");
+        for (x, y) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
+            assert_eq!(0, at(&off, 16, x, y)[3], "the corner at {x},{y} is clear");
+        }
+        assert_eq!([142, 142, 147, 255], at(&off, 16, 8, 2), "grey inside, fully there");
+        assert_eq!([142, 142, 147, 255], at(&off, 16, 0, 8), "and out to the middle of each side");
+        let edge = at(&off, 16, 1, 1)[3];
+        assert!(edge > 0 && edge < 255, "the curve's edge is smoothed: {edge}");
+
+        // MakeIcon's bars at 16 px: 2 thick, uprights at x 4-5 and 10-11 from y 4 to 11, the crossbar at y 7-8.
+        let white = [255, 255, 255, 255];
+        for y in 0..16 {
+            for x in 0..16 {
+                let upright = (4..12).contains(&y) && ((4..6).contains(&x) || (10..12).contains(&x));
+                let crossbar = (7..9).contains(&y) && (4..12).contains(&x);
+                assert_eq!(upright || crossbar, at(&off, 16, x, y) == white, "the H at {x},{y}");
+            }
+        }
+
+        let on = icon_pixels(16, true);
+        assert_eq!([255, 170, 0, 255], at(&on, 16, 8, 2), "amber while HDR is on");
+        assert_eq!([0, 0, 0, 255], at(&on, 16, 4, 4), "with a black H");
+        assert_eq!(0, at(&on, 16, 0, 0)[3], "and the same shape");
+
+        for size in [20, 24, 32, 1, 2] {
+            let pixels = icon_pixels(size, false);
+            assert!(
+                pixels.len() == size * size * 4 && at(&pixels, size, size / 2, size / 2)[3] == 255,
+                "any size the system asks for: {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_mask_marks_the_clear_pixels() {
+        let pixels = icon_pixels(16, false);
+        let mask = icon_mask(&pixels, 16);
+        assert_eq!(16 * 2, mask.len(), "16 pixels: two bytes a row");
+        assert_eq!(0x80, mask[0] & 0x80, "the top left corner shows what is behind");
+        assert_eq!(0x01, mask[1] & 0x01, "and the top right one");
+        assert_eq!([0, 0], mask[16..18], "a row through the middle hides it all");
+        assert_eq!(
+            20 * 4,
+            icon_mask(&icon_pixels(20, false), 20).len(),
+            "20 pixels: rows filled up to 32 bits"
+        );
+    }
+
+    #[test]
+    fn tooltip_stays_within_the_limit() {
+        assert_eq!(
+            "Display Switch 0.0.0\nWaiting for a game",
+            tooltip("0.0.0", "Waiting for a game"),
+            "name and version, then the status"
+        );
+        let exact = tooltip("1.2.3", &"x".repeat(63 - 21));
+        assert!(
+            exact.encode_utf16().count() == 63 && exact.ends_with('x'),
+            "63 characters still fit"
+        );
+        let long = tooltip("1.2.3", &"x".repeat(63 - 20));
+        assert_eq!(63, long.encode_utf16().count(), "one more is cut back to 63");
+        assert!(
+            long.ends_with("x…") && long.starts_with("Display Switch 1.2.3\nxxx"),
+            "the first 62 and an ellipsis"
+        );
+        let pair = tooltip("1.2.3", &format!("{}\u{1f3ae}tail", "x".repeat(40)));
+        assert!(
+            pair.ends_with("x…") && pair.encode_utf16().count() == 62,
+            "a character that takes two units is not cut in half"
+        );
+    }
+}
