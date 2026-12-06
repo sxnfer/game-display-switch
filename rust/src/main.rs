@@ -10,6 +10,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod clock;
+mod contract;
 mod data;
 mod games;
 mod guard;

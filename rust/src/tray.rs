@@ -74,7 +74,7 @@ pub fn icon_pixels(size: usize, on: bool) -> Vec<u8> {
 pub fn icon_mask(pixels: &[u8], size: usize) -> Vec<u8> {
     let row = size.div_ceil(16) * 2;
     let mut mask = vec![0u8; row * size];
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] == 0 {
             mask[i / size * row + i % size / 8] |= 0x80 >> (i % size % 8);
         }

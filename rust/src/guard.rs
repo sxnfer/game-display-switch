@@ -148,7 +148,7 @@ fn swap(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<
 pub fn read_lines(path: &Path) -> io::Result<Vec<String>> {
     let bytes = fs::read(path)?;
     let utf16 = |unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|pair| unit([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|&pair| unit(pair)).collect();
         String::from_utf16_lossy(&units)
     };
     let text = match bytes.as_slice() {
