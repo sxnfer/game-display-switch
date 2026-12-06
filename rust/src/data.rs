@@ -47,14 +47,15 @@ pub fn locate(test_dir: Option<OsString>) -> Data {
     }
 }
 
-/// %AppData%, asked of Windows as .NET's Environment.GetFolderPath does (the environment variable can be missing).
+/// One of Windows' own folders (a CSIDL_ number), asked of Windows as .NET's Environment.GetFolderPath does (the
+/// environment variable can be missing). Empty if Windows has none.
 #[cfg(windows)]
-fn app_data() -> PathBuf {
+fn special_folder(csidl: u32) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_APPDATA};
+    use windows::Win32::UI::Shell::SHGetFolderPathW;
     let mut path = [0u16; 260];
     // SAFETY: the buffer is the MAX_PATH characters the function is documented to need, and outlives the call.
-    let found = unsafe { SHGetFolderPathW(None, CSIDL_APPDATA as i32, None, 0, &mut path) };
+    let found = unsafe { SHGetFolderPathW(None, csidl as i32, None, 0, &mut path) };
     let len = if found.is_ok() {
         path.iter().position(|&c| c == 0).unwrap_or(0)
     } else {
@@ -63,10 +64,28 @@ fn app_data() -> PathBuf {
     OsString::from_wide(&path[..len]).into()
 }
 
+/// %AppData%.
+#[cfg(windows)]
+fn app_data() -> PathBuf {
+    special_folder(windows::Win32::UI::Shell::CSIDL_APPDATA)
+}
+
+/// %ProgramData%, where Epic keeps its list of installed games. Only read: a test run reads the real one.
+#[cfg(windows)]
+pub fn program_data() -> Option<PathBuf> {
+    Some(special_folder(windows::Win32::UI::Shell::CSIDL_COMMON_APPDATA)).filter(|dir| !dir.as_os_str().is_empty())
+}
+
 /// There is no %AppData% elsewhere, and the app doesn't run there: the checks only need a path.
 #[cfg(not(windows))]
 fn app_data() -> PathBuf {
     PathBuf::new()
+}
+
+/// Nor a %ProgramData%: the checks give the game scan folders of their own.
+#[cfg(not(windows))]
+pub fn program_data() -> Option<PathBuf> {
+    None
 }
 
 // ---- settings ----
@@ -96,17 +115,29 @@ impl Data {
     }
 }
 
-/// Keys and values under HKEY_CURRENT_USER, by the key's path.
+/// Where a key is. The app's own settings are all the user's; the game scan also reads the machine's lists of
+/// installed games, in both of 64-bit Windows' views of them, as the C# app does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hive {
+    User,
+    Machine,
+    /// HKEY_LOCAL_MACHINE as a 32-bit program sees it.
+    Machine32,
+}
+
+/// Keys and values under HKEY_CURRENT_USER (and, to read, HKEY_LOCAL_MACHINE), by the key's path.
 #[cfg(windows)]
 pub mod registry {
+    use super::Hive;
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
     };
 
-    /// An open key under HKEY_CURRENT_USER, closed when it goes.
+    /// An open key, closed when it goes.
     struct Key(HKEY);
 
     impl Drop for Key {
@@ -117,9 +148,18 @@ pub mod registry {
     }
 
     fn open(path: &str) -> Option<Key> {
+        open_in(Hive::User, path)
+    }
+
+    fn open_in(hive: Hive, path: &str) -> Option<Key> {
+        let (root, view) = match hive {
+            Hive::User => (HKEY_CURRENT_USER, REG_SAM_FLAGS(0)),
+            Hive::Machine => (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+            Hive::Machine32 => (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+        };
         let mut key = HKEY::default();
         // SAFETY: the path is a NUL-ended string that lives for the call; `key` is filled in on success.
-        let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut key) };
+        let opened = unsafe { RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ | view, &mut key) };
         (opened == ERROR_SUCCESS).then_some(Key(key))
     }
 
@@ -168,9 +208,9 @@ pub mod registry {
 
     /// A text value; None if it isn't there, isn't text, or is longer than any path the app reads this way.
     // Why: the C# app takes it `as string`, which .NET gives for REG_SZ and REG_EXPAND_SZ. (.NET also fills in the
-    // %NAMES% of the second kind; nothing read here has any.)
-    pub fn read_text(path: &str, name: &str) -> Option<String> {
-        let key = open(path)?;
+    // %NAMES% of the second kind; the launchers write their paths as plain REG_SZ, so that is left out.)
+    pub fn read_text(hive: Hive, path: &str, name: &str) -> Option<String> {
+        let key = open_in(hive, path)?;
         let (mut kind, mut data, mut size) = (REG_VALUE_TYPE(0), [0u16; 1024], 2048u32);
         // SAFETY: `data` is the `size` bytes it is said to be; all three out-pointers outlive the call.
         let read = unsafe {
@@ -192,8 +232,8 @@ pub mod registry {
     }
 
     /// The names of the keys right under a key. None: the key isn't there, or can't be read.
-    pub fn subkeys(path: &str) -> Option<Vec<String>> {
-        let key = open(path)?;
+    pub fn subkeys(hive: Hive, path: &str) -> Option<Vec<String>> {
+        let key = open_in(hive, path)?;
         let mut names = Vec::new();
         for index in 0.. {
             let mut name = [0u16; 256]; // a key's name is at most 255 characters
@@ -255,11 +295,21 @@ pub mod registry {
     }
 }
 
-/// There is no registry elsewhere: the checks get one of their own, per thread, so they can run side by side.
+/// There is no registry elsewhere: the checks get one of their own, per thread, so they can run side by side. The
+/// machine's keys are in it under `HKLM\…` and `HKLM32\…`.
 #[cfg(not(windows))]
 pub mod registry {
+    use super::Hive;
     use std::cell::RefCell;
     use std::collections::HashMap;
+
+    fn at(hive: Hive, path: &str) -> String {
+        match hive {
+            Hive::User => path.to_string(),
+            Hive::Machine => format!(r"HKLM\{path}"),
+            Hive::Machine32 => format!(r"HKLM32\{path}"),
+        }
+    }
 
     type Values<T> = RefCell<HashMap<(String, String), T>>;
     thread_local! {
@@ -276,15 +326,17 @@ pub mod registry {
         true
     }
 
-    pub fn read_text(path: &str, name: &str) -> Option<String> {
-        TEXTS.with_borrow(|texts| texts.get(&(path.to_string(), name.to_string())).cloned())
+    pub fn read_text(hive: Hive, path: &str, name: &str) -> Option<String> {
+        TEXTS.with_borrow(|texts| texts.get(&(at(hive, path), name.to_string())).cloned())
     }
 
-    /// A key is there once a number was written into it or below it.
-    pub fn subkeys(path: &str) -> Option<Vec<String>> {
+    /// A key is there once a value was written into it or below it.
+    pub fn subkeys(hive: Hive, path: &str) -> Option<Vec<String>> {
+        let path = at(hive, path);
         let below = format!(r"{path}\");
-        let keys: Vec<String> = INTS.with_borrow(|ints| ints.keys().map(|(key, _)| key.clone()).collect());
-        if !keys.iter().any(|key| key == path || key.starts_with(&below)) {
+        let mut keys: Vec<String> = INTS.with_borrow(|ints| ints.keys().map(|(key, _)| key.clone()).collect());
+        keys.extend(TEXTS.with_borrow(|texts| texts.keys().map(|(key, _)| key.clone()).collect::<Vec<_>>()));
+        if !keys.iter().any(|key| *key == path || key.starts_with(&below)) {
             return None;
         }
         let rest = keys.iter().filter_map(|key| key.strip_prefix(&below));
@@ -299,6 +351,7 @@ pub mod registry {
     pub fn delete(path: &str) {
         let below = format!(r"{path}\");
         INTS.with_borrow_mut(|ints| ints.retain(|(key, _), _| key != path && !key.starts_with(&below)));
+        TEXTS.with_borrow_mut(|texts| texts.retain(|(key, _), _| key != path && !key.starts_with(&below)));
     }
 
     pub fn read_texts(path: &str) -> Vec<(String, String)> {

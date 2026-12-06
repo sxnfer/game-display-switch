@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::data::{registry, Data};
+use crate::data::{registry, Data, Hive};
+use crate::discover;
 use crate::games::ignore_case;
 use crate::guard::Guard;
 
@@ -31,7 +32,7 @@ fn apps_key(data: &Data) -> String {
 // round the number, and takes Running only as a REG_DWORD of 1.
 pub fn running_apps(data: &Data) -> Option<HashSet<i32>> {
     let apps = apps_key(data);
-    let ids = registry::subkeys(&apps)?
+    let ids = registry::subkeys(Hive::User, &apps)?
         .into_iter()
         .filter_map(|key| Some((key.trim().parse::<i32>().ok()?, key)));
     let running = ids.filter(|(_, key)| registry::read_int(&format!(r"{apps}\{key}"), "Running") == Some(1));
@@ -74,14 +75,14 @@ pub fn vdf(text: &str, key: &str) -> Option<String> {
 }
 
 // Why: .NET's File.ReadAllText turns bytes that aren't UTF-8 into U+FFFD and drops a byte order mark.
-fn read(file: &Path) -> std::io::Result<String> {
+pub fn read(file: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(file)?;
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
 
 /// Every Steam library's steamapps folder: Steam's own, and the ones its library list names. A list that can't be
 /// read, a path with a typo or a drive that is gone skips only itself.
-fn libraries(steam: &Path, guard: &Guard) -> Vec<PathBuf> {
+pub fn libraries(steam: &Path, guard: &Guard) -> Vec<PathBuf> {
     let mut libs = vec![steam.to_path_buf()];
     let list = steam.join("steamapps").join("libraryfolders.vdf");
     if list.is_file() {
@@ -93,11 +94,18 @@ fn libraries(steam: &Path, guard: &Guard) -> Vec<PathBuf> {
                     .filter(|p| !p.is_empty())
                     .map(|p| p.replace(r"\\", r"\").into()),
             ),
-            Err(e) => guard.log(&format!("Game scan skipped Steam's library list: {e}")),
+            Err(e) => discover::skipped(guard, "Steam's library list", &discover::dotnet(&e, &list, true)),
         }
     }
     let mut seen = HashSet::new();
     libs.retain(|lib| seen.insert(ignore_case(&lib.to_string_lossy())));
+    libs.retain(|lib| {
+        let bad = discover::bad_chars(&lib.to_string_lossy());
+        if bad {
+            discover::skipped(guard, &format!("Steam library {}", lib.display()), discover::ILLEGAL);
+        }
+        !bad
+    });
     libs.into_iter()
         .map(|lib| lib.join("steamapps"))
         .filter(|apps| apps.is_dir())
@@ -119,17 +127,23 @@ pub fn label_in(steam: &Path, app_id: i32, guard: &Guard) -> Option<String> {
                 Some(format!("Steam: {}", name.unwrap_or_default()))
             }
             Err(e) => {
-                guard.log(&format!("Game scan skipped Steam app {app_id} in {}: {e}", apps.display()));
+                let what = format!("Steam app {app_id} in {}", apps.display());
+                discover::skipped(guard, &what, &discover::dotnet(&e, &manifest, true));
                 None
             }
         }
     })
 }
 
+/// Steam's folder, as the registry names it. None without Steam.
+pub fn folder(data: &Data) -> Option<PathBuf> {
+    let steam = registry::read_text(Hive::User, data.steam_key, "SteamPath");
+    steam.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
 /// The same, with the Steam folder the registry names. Runs on the UI thread, the moment Play is pressed.
 pub fn label(data: &Data, app_id: i32, guard: &Guard) -> Option<String> {
-    let steam = registry::read_text(data.steam_key, "SteamPath").filter(|path| !path.is_empty())?;
-    label_in(Path::new(&steam), app_id, guard)
+    label_in(&folder(data)?, app_id, guard)
 }
 
 #[cfg(windows)]

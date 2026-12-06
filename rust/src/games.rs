@@ -49,8 +49,13 @@ fn one_to_one<I: Iterator<Item = char>>(change: fn(char) -> I) -> impl Fn(char) 
 
 /// A running program's file name as the lists hold it: "Game.exe" → "game".
 pub fn lowered(exe: &str) -> String {
-    let lower: String = exe.chars().map(one_to_one(char::to_lowercase)).collect();
+    let lower = lower(exe);
     lower.strip_suffix(".exe").map(str::to_string).unwrap_or(lower)
+}
+
+/// Lower case, one character for one, as .NET's ToLowerInvariant.
+pub fn lower(s: &str) -> String {
+    s.chars().map(one_to_one(char::to_lowercase)).collect()
 }
 
 /// The key of .NET's StringComparer.OrdinalIgnoreCase: the text in upper case, compared UTF-16 unit by unit.
