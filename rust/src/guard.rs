@@ -70,7 +70,6 @@ impl Guard {
     }
 
     /// Saves a short text (a .state file) as it is. False if it couldn't: the old file is untouched.
-    #[allow(dead_code)] // until the engine saves its .state files
     pub fn save_text(&self, path: &Path, text: &str) -> bool {
         self.save(path, |tmp| fs::write(tmp, text))
     }
@@ -91,7 +90,6 @@ impl Guard {
     }
 
     /// Deletes one of the app's files. True if it is gone (or never was); false, and logged, if it couldn't be.
-    #[allow(dead_code)] // until the engine deletes its .state files
     pub fn delete(&self, path: &Path) -> bool {
         match fs::remove_file(path) {
             Ok(()) => true,

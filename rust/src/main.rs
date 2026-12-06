@@ -1,6 +1,7 @@
 //! Display Switch (formerly HDR Switch): a tiny tray app. Windows HDR turns on while a game from your list runs
-//! and goes back to SDR a few seconds after it closes. This is the Rust rewrite, so far its skeleton: one copy at
-//! a time, the data folder, games.txt, the two logs, the tray icon and a way out. Nothing switches yet.
+//! and goes back to SDR a few seconds after it closes. This is the Rust rewrite, so far its core: one copy at a
+//! time, the data folder, games.txt, the two logs, the tray icon, and the switch itself (engine.rs). The flyout,
+//! Steam's Play, the game scan, recorders, resolutions and brightness are still to come.
 //!
 //! Plain logic (parsing, log lines, the icon's pixels) builds on every platform so its checks run anywhere;
 //! everything that calls Windows is behind `cfg(windows)`.
@@ -12,8 +13,11 @@
 mod clock;
 mod contract;
 mod data;
+mod engine;
 mod games;
 mod guard;
+mod hdr;
+mod scan;
 mod switchlog;
 mod tray;
 mod ui;
@@ -27,18 +31,21 @@ mod testkit;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe, PanicHookInfo};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use switchlog::then;
 
 /// The app's version, "1.2.3": the release's tag, or 0.0.0 for a build without one (see build.rs).
 pub const VERSION: &str = env!("HDRSWITCH_VERSION");
 
-/// What every part of the app shares: where its files are, and the two logs.
+/// What every part of the app shares: where its files are, the two logs, and what must be put back on any way out.
 pub struct App {
     pub data: data::Data,
     pub guard: guard::Guard,
     pub log: switchlog::SwitchLog,
+    /// The displays whose HDR this app turned on: the engine's own list, copied here whenever it changes, so a
+    /// thread that is ending the app on an error can switch them back without the engine.
+    pub owned: Mutex<Vec<hdr::Display>>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -93,7 +100,9 @@ fn on_panic(info: &PanicHookInfo) {
 }
 
 /// The process is about to end of an error: do what must not be left undone, as `exit` would. From any thread;
-/// runs once; never panics. Today that is the icon; the engine adds putting the displays back.
+/// runs once; never panics.
+// Why not through the UI thread, as the C# app tries first: the list of what to put back is shared (App::owned), so
+// this thread can do it at once, also when the UI thread is the one that is stuck.
 pub fn last_chance() {
     static DYING: AtomicBool = AtomicBool::new(false);
     let Some(app) = APP.get() else { return };
@@ -104,14 +113,27 @@ pub fn last_chance() {
         "last-chance",
         &[then("the app is ending on an error: putting back whatever is still switched")],
     );
+    engine::put_back(app);
     #[cfg(windows)]
     tray::remove_icon();
 }
+
+// ---- the flyout's two doors, until the flyout is joined on ----
+
+/// A left click on the tray icon: where the C# app calls flyout.Toggle().
+pub fn flyout_toggle() {}
+
+/// The app's state changed: where the C# app calls flyout.Sync(). Never called from inside the engine's own work,
+/// so the flyout can ask for a snapshot here.
+pub fn flyout_sync() {}
 
 // ---- start and exit ----
 
 #[cfg(not(windows))]
 fn main() {}
+
+#[cfg(not(windows))]
+pub fn exit() {}
 
 #[cfg(windows)]
 use {
@@ -128,14 +150,34 @@ use {
 #[cfg(windows)]
 static ONLY_COPY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
+/// `--bench-scan <file>`: times 10 000 looks at the process list, the call the scan makes up to four times a
+/// second, and writes the mean in microseconds per look to the file. Nothing else of the app is started.
+#[cfg(windows)]
+fn bench_scan(file: &std::ffi::OsStr) -> i32 {
+    const LOOKS: u32 = 10_000;
+    let mut procs = scan::Procs::new();
+    let started = std::time::Instant::now();
+    for _ in 0..LOOKS {
+        procs.snapshot();
+    }
+    let mean = started.elapsed().as_secs_f64() * 1e6 / f64::from(LOOKS);
+    let written = !procs.list.is_empty() && std::fs::write(file, format!("{mean:.2}\r\n")).is_ok();
+    i32::from(!written)
+}
+
 #[cfg(windows)]
 fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(at) = args.iter().position(|a| a == "--bench-scan") {
+        std::process::exit(args.get(at + 1).map_or(2, |file| bench_scan(file)));
+    }
     let data = data::locate(std::env::var_os("HDRSWITCH_DATA"));
     let (guard, log) = (
         guard::Guard::new(data.dir.join("error.log")),
         switchlog::SwitchLog::new(data.dir.join("display.log")),
     );
-    let app = APP.get_or_init(|| App { data, guard, log });
+    let owned = Mutex::new(Vec::new());
+    let app = APP.get_or_init(|| App { data, guard, log, owned });
     std::panic::set_hook(Box::new(on_panic));
 
     // Draws the flyout over made-up state into a PNG (ui/render.rs): checks its look. No lock, no icon, no files.
@@ -145,7 +187,7 @@ fn main() {
     }
 
     // --updated: started by the old version during an update. Wait for it to exit instead of giving up.
-    let patience = if std::env::args_os().any(|a| a == "--updated") { 15000 } else { 0 };
+    let patience = if args.iter().any(|a| a == "--updated") { 15000 } else { 0 };
     // SAFETY: a constant name and no security attributes; the handle is kept for the life of the process.
     let only_copy = unsafe { CreateMutexW(None, false, w!(r"Local\HdrSwitch.SingleInstance")) }.expect("the single-instance lock");
     // SAFETY: the handle was made just above. A lock its last owner died holding (abandoned) is ours all the same.
@@ -161,14 +203,8 @@ fn main() {
         app.guard
             .error(&format!("Couldn't create {}", app.data.dir.display()), &e.to_string());
     }
-    let mut list = games::Games::default();
-    list.load(&app.data.dir.join("games.txt"), &app.guard);
     tray::create();
-    // After the icon: a reader of the log takes this line as "the app is up".
-    app.log.write(
-        "start",
-        &[switchlog::kv("version", VERSION), switchlog::kv("games", list.games.len())],
-    );
+    engine::start(app);
     tray::run();
 }
 
@@ -180,7 +216,11 @@ pub fn exit() {
     if EXITING.swap(true, Relaxed) {
         return;
     }
-    app().log.write("exit", &[then("putting back whatever is still switched")]);
+    // The engine writes the exit line and puts everything back. If it is in the middle of something (this exit came
+    // from inside it), what it switched goes back without it.
+    if engine::with(engine::Engine::exit).is_none() {
+        engine::put_back(app());
+    }
     tray::remove_icon();
     // SAFETY: the handle is the lock `main` took on this thread; PostQuitMessage only ends this thread's loop.
     unsafe {
