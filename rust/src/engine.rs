@@ -1,0 +1,2528 @@
+//! The switch itself: a game from the list starts and HDR goes on; the last one closes and, after the wait, HDR
+//! goes back to SDR. Only HDR this app turned on is turned off, also after the app was killed mid-game (hdr.state),
+//! and nothing switches while the app is paused.
+//!
+//! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
+//! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
+//! handed on from there, one at a time. What other parts need from it are three plain functions, `snapshot`, `send`
+//! and `programs` (contract.rs), and `put_back` for a process that is ending on an error.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
+use std::time::Instant;
+
+use crate::contract::{self, AppInfo, Command, Host, Live, Settings, Snapshot};
+use crate::games::{ignore_case, Games};
+use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
+use crate::switchlog::{kv, then};
+use crate::{scan, tray, App, VERSION};
+
+// The timers, which tick at the tray icon's window.
+/// The look at the process list: four times a second while no game runs, else once.
+pub const SCAN: usize = 1;
+/// The wait before SDR comes back.
+pub const GRACE: usize = 2;
+/// A list was saved: read again once the saving has stopped for this long.
+pub const RELOAD: usize = 3;
+const RELOAD_MS: u32 = 300;
+
+const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
+const NOTHING: Option<&str> = None;
+const NO_LONGER_NEEDED: &str = "nothing needs HDR on it any more";
+
+/// The wait before SDR comes back, as it is used: whatever the registry holds, the timer can run it.
+pub fn valid_delay(seconds: i32) -> i32 {
+    seconds.clamp(1, 600)
+}
+
+/// The display a game's competitive resolution goes on, and why: the screen it was on last time if that is
+/// connected, else the main display.
+pub fn target_display(remembered: Option<&str>, primary: &str, connected: &[String]) -> (String, String) {
+    match remembered.filter(|screen| !screen.is_empty()) {
+        None => (primary.to_string(), "primary(no-remembered-screen)".to_string()),
+        Some(screen) if connected.iter().any(|c| c == screen) => {
+            let why = if screen == primary {
+                "games-screen(remembered,primary)"
+            } else {
+                "games-screen(remembered)"
+            };
+            (screen.to_string(), why.to_string())
+        }
+        Some(screen) => (primary.to_string(), format!("primary(remembered={screen},not-connected)")),
+    }
+}
+
+/// The notices about a game's own switch: each reason is said once per start of the game, and the latest one is
+/// kept for the game's page in the flyout until the next switch for that game. Names ignore case.
+#[derive(Default)]
+pub struct Notices {
+    told: HashSet<Vec<u16>>,
+    latest: HashMap<Vec<u16>, String>,
+}
+
+impl Notices {
+    /// Keeps the text as the game's latest. True if this reason hasn't been said since the game was started: notify.
+    pub fn tell(&mut self, game: &str, reason: &str, text: &str) -> bool {
+        self.latest.insert(ignore_case(game), text.to_string());
+        self.told.insert(ignore_case(&format!("{game}/{reason}")))
+    }
+
+    /// The game was started: every reason is said again if it comes up again. Its latest notice stays.
+    pub fn launch(&mut self, game: &str) {
+        let prefix = ignore_case(&format!("{game}/"));
+        self.told.retain(|key| !key.starts_with(&prefix));
+    }
+
+    /// A new switch for the game begins: what was wrong last time is only kept if it comes up again.
+    #[allow(dead_code)] // until a game's resolution is switched
+    pub fn clear(&mut self, game: &str) {
+        self.latest.remove(&ignore_case(game));
+    }
+
+    /// The game's profile changed: as if nothing had been said.
+    #[allow(dead_code)] // until a game's resolution is switched
+    pub fn forget(&mut self, game: &str) {
+        self.launch(game);
+        self.clear(game);
+    }
+
+    /// The latest notice about the game.
+    pub fn latest(&self, game: &str) -> Option<&str> {
+        self.latest.get(&ignore_case(game)).map(String::as_str)
+    }
+}
+
+/// A game that runs, and the watch on its exit. None: Windows won't let the app wait for it (a game that runs as
+/// administrator or behind anti-cheat), so its exit is noticed by the once-a-second look at the process list.
+struct Running {
+    pid: u32,
+    name: String,
+    watch: Option<scan::Watch>,
+}
+
+pub struct Engine {
+    app: &'static App,
+    list: Games,
+    /// `list.games` again, for the look at every running program four times a second.
+    listed: HashSet<String>,
+    procs: scan::Procs,
+    /// In the order they were found.
+    running: Vec<Running>,
+    /// Process id → when the list was last looked at without it (-1: there since the first look).
+    absent_at: HashMap<u32, i64>,
+    last_scan_at: i64,
+    last_chores: i64,
+    scan_ms: u32,
+    /// `now_ms` counts from here.
+    since: Instant,
+    /// The displays whose HDR this app turned on, and has to turn off again.
+    owned: Vec<Display>,
+    tries: Tries,
+    /// Game → the screen (\\.\DISPLAY2) it was on last time.
+    screens: HashMap<String, String>,
+    notices: Notices,
+    /// The latest setup hint.
+    notice: Option<String>,
+    /// Games that were told "restart the game" in this run.
+    hinted: HashSet<String>,
+    /// For this run: nothing switches until it is resumed (Ctrl+Alt+H or the flyout).
+    pub paused: bool,
+    /// Seconds before SDR comes back.
+    delay: i32,
+    /// The wait before SDR is running, since then.
+    grace: Option<Instant>,
+    hotkey: bool,
+    /// The state changed: the flyout is told once this piece of work is done (see `with`).
+    sync_due: bool,
+}
+
+thread_local! {
+    /// The UI thread's engine. No other thread has one.
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+/// Starts the engine: on the UI thread, once the tray icon's window is there.
+pub fn start(app: &'static App) {
+    let engine = Engine::start(app);
+    ENGINE.set(Some(engine));
+}
+
+/// Does one piece of work with the engine. None if there is none on this thread, or if it is in the middle of
+/// another piece (Windows called back into the app from a call the engine is making): nothing is done then.
+pub fn with<R>(work: impl FnOnce(&mut Engine) -> R) -> Option<R> {
+    let (result, sync) = ENGINE.with(|engine| {
+        let mut engine = engine.try_borrow_mut().ok()?;
+        let engine = engine.as_mut()?;
+        let result = work(engine);
+        Some((result, std::mem::take(&mut engine.sync_due)))
+    })?;
+    // Only now, with the engine free again: the flyout asks for a snapshot from in here.
+    if sync {
+        crate::flyout_sync();
+    }
+    Some(result)
+}
+
+// ---- what the flyout gets (contract.rs) ----
+
+pub fn host() -> Host {
+    Host { snapshot, send, programs }
+}
+
+fn snapshot() -> Snapshot {
+    with(|engine| engine.snapshot()).unwrap_or_default()
+}
+
+fn send(command: Command) {
+    if command == Command::Exit {
+        crate::exit(); // not from inside the engine: exit asks for it itself
+    } else {
+        with(|engine| engine.send(command));
+    }
+}
+
+fn programs() -> Vec<String> {
+    let mut procs = scan::Procs::new();
+    procs.snapshot();
+    scan::windowed_names(&procs.list, &scan::windowed_pids())
+}
+
+/// For the end-to-end tests, and only in a test run: a command as the flyout will send it (1: pause or resume, 2:
+/// the wait in seconds; anything else: none), and then everything the flyout would be given, written to
+/// snapshot.txt in the data folder.
+pub fn test_command(app: &App, what: usize, value: isize) {
+    let host = host();
+    match what {
+        1 => (host.send)(Command::SetPaused(value != 0)),
+        2 => (host.send)(Command::SetDelay(value as i32)),
+        _ => {}
+    }
+    let text = format!("{:#?}\r\nprograms: {:?}\r\n", (host.snapshot)(), (host.programs)());
+    app.guard.save_text(&app.data.dir.join("snapshot.txt"), &text);
+}
+
+// ---- putting HDR back, with or without the engine ----
+
+/// One of the app's displays back to SDR. True if it is no longer the app's: switched, or nothing left to switch.
+/// False: Windows refused and HDR is still on, so it stays the app's. from_scan: a retry by the scan, which has a
+/// budget.
+fn to_sdr(app: &App, tries: &mut Tries, display: &Display, why: &str, from_scan: bool) -> bool {
+    let key = format!("off|{}", display.key());
+    if from_scan && !tries.may(&key) {
+        return false;
+    }
+    if !from_scan {
+        tries.clear(&key); // something new sends it back: the scan's budget starts again
+    }
+    let ok = hdr::set(&app.data, display, false);
+    let still_on = !ok && hdr::all(&app.data).iter().any(|d| d.same(display) && d.on);
+    let failures = if ok || !still_on { 0 } else { tries.fail(&key) };
+    let outcome = hdr::after_off(ok, still_on, failures);
+    let gone = matches!(outcome, Off::Done | Off::Gone);
+    if gone {
+        tries.clear(&key);
+    }
+    let outcome = match outcome {
+        Off::Done => "off".to_string(),
+        Off::Gone => "refused, but the display is gone or its HDR is off already: nothing left to switch, let go of".to_string(),
+        Off::Retry => "FAILED (Windows refused, HDR is still on): still this app's, tried again by the scan in a second".to_string(),
+        Off::Rest => format!(
+            "FAILED (Windows refused {HDR_TRIES} times, HDR is still on): still this app's; the scan stops trying, the next game closing, pause or exit tries again"
+        ),
+    };
+    let attempt = (!ok).then(|| format!("{failures}/{HDR_TRIES}"));
+    app.log.write(
+        "hdr-off",
+        &[
+            kv("display", &display.gdi),
+            kv("why", why),
+            kv("by", if from_scan { "scan-retry" } else { "event" }),
+            kv("try", attempt.as_ref()),
+            then(&outcome),
+        ],
+    );
+    gone
+}
+
+/// Which displays the app switched to HDR, kept where a later run finds it (hdr.state) and where another thread of
+/// this run does (App::owned). Written after HDR went on and after it went off, so a crash in between errs towards
+/// not owning: HDR the app can't be sure it switched is never switched off.
+fn save_owned(app: &App, owned: &[Display]) {
+    *app.owned.lock().unwrap_or_else(PoisonError::into_inner) = owned.to_vec();
+    let file = app.data.dir.join("hdr.state");
+    if owned.is_empty() {
+        app.guard.delete(&file);
+    } else {
+        let ids: Vec<String> = owned.iter().map(Display::id).collect();
+        app.guard.save_text(&file, &hdr::format_hdr_state(ids.iter().map(String::as_str)));
+    }
+}
+
+/// Every display the app switched to HDR goes back to SDR, without the engine: the process is ending on an error,
+/// or the engine is in the middle of something. From any thread.
+pub fn put_back(app: &App) {
+    let mut owned = app.owned.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if owned.is_empty() {
+        return;
+    }
+    let mut tries = Tries::new(HDR_TRIES);
+    owned.retain(|display| !to_sdr(app, &mut tries, display, NO_LONGER_NEEDED, false));
+    save_owned(app, &owned);
+}
+
+impl Engine {
+    /// Everything the C# app's constructor does for the switch, in its order.
+    fn start(app: &'static App) -> Engine {
+        let mut engine = Engine {
+            app,
+            list: Games::default(),
+            listed: HashSet::new(),
+            procs: scan::Procs::new(),
+            running: Vec::new(),
+            absent_at: HashMap::new(),
+            last_scan_at: -1,
+            last_chores: -1,
+            scan_ms: scan::SCAN_MS,
+            since: Instant::now(),
+            owned: Vec::new(),
+            tries: Tries::new(HDR_TRIES),
+            screens: app.data.read_screens(),
+            notices: Notices::default(),
+            notice: None,
+            hinted: HashSet::new(),
+            paused: false,
+            delay: valid_delay(app.data.read_int("SdrDelay").unwrap_or(3)),
+            grace: None,
+            hotkey: false,
+            sync_due: false,
+        };
+        engine.load_list();
+        // A reader of the log takes this line as "the app is up". The pairs about resolutions come with them.
+        app.log.write(
+            "start",
+            &[
+                kv("version", VERSION),
+                kv("games", engine.listed.len()),
+                kv("target", &hdr::primary_gdi(&app.data)),
+                kv(
+                    "why",
+                    "primary(a game's resolution goes on the screen the game was on last time, else here)",
+                ),
+                kv("hdr", &engine.hdr_text()),
+            ],
+        );
+        #[cfg(windows)]
+        if let Err(e) = crate::games::watch(&app.data.dir, || tray::post(tray::FILES_CHANGED, 0)) {
+            app.guard
+                .error(&format!("Couldn't watch {}", app.data.dir.display()), &e.to_string());
+        }
+        engine.hotkey = tray::register_hotkey();
+        engine.recover_hdr(); // a previous run was killed while a game had its HDR
+        engine.rescan(); // games that were already running
+        engine.start_grace(); // HDR taken back from that run, with no game left that wants it: SDR after the usual wait
+        engine.set_scan_rate();
+        tray::set_timer(SCAN, engine.scan_ms);
+        engine.update_tray();
+        engine
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.since.elapsed().as_millis() as i64
+    }
+
+    fn log(&self, what: &str, pieces: &[String]) {
+        self.app.log.write(what, pieces);
+    }
+
+    // ---- what comes in ----
+
+    pub fn on_timer(&mut self, id: usize) {
+        match id {
+            SCAN => self.scan_tick(),
+            GRACE => {
+                self.stop_grace();
+                self.log("grace-fire", &[kv("afterSeconds", self.delay)]);
+                self.settle();
+            }
+            RELOAD => {
+                tray::kill_timer(RELOAD);
+                self.load_list();
+                self.forget_removed();
+                self.rescan();
+            }
+            _ => {}
+        }
+    }
+
+    /// Word from another thread or from Windows (the codes are tray.rs's).
+    pub fn posted(&mut self, code: usize, value: isize) {
+        match code {
+            tray::EXITED => self.exited(value as u32),
+            tray::FILES_CHANGED => tray::set_timer(RELOAD, RELOAD_MS), // again from the start with every change
+            tray::DISPLAY_CHANGED => {
+                self.log("display-changed", &[self.state(), then("no mode of ours: nothing to do")]);
+                self.update_tray(); // HDR may have been switched by hand
+            }
+            // Why: the events .NET's SystemEvents.PowerModeChanged tells the C# app of, under its names for them.
+            tray::POWER => {
+                let event = match value {
+                    4 | 5 => "Suspend",
+                    6..=8 => "Resume",
+                    9..=11 => "StatusChange",
+                    _ => return,
+                };
+                let outcome = if event == "Resume" { "noted (no mode of ours)" } else { "noted" };
+                self.log("power", &[kv("event", event), self.state(), then(outcome)]);
+            }
+            // Why: Windows' WTS_ numbers 1 to 9, under .NET's SessionSwitchReason names.
+            tray::SESSION => {
+                const EVENTS: [&str; 9] = [
+                    "ConsoleConnect",
+                    "ConsoleDisconnect",
+                    "RemoteConnect",
+                    "RemoteDisconnect",
+                    "SessionLogon",
+                    "SessionLogoff",
+                    "SessionLock",
+                    "SessionUnlock",
+                    "SessionRemoteControl",
+                ];
+                let Some(event) = usize::try_from(value - 1).ok().and_then(|at| EVENTS.get(at)) else {
+                    return;
+                };
+                let back = matches!(value, 1 | 8); // the display is in use again
+                let outcome = if back { "noted (no mode of ours)" } else { "noted" };
+                self.log("session", &[kv("event", *event), self.state(), then(outcome)]);
+            }
+            _ => {}
+        }
+    }
+
+    /// A command from the flyout: done completely before this returns.
+    fn send(&mut self, command: Command) {
+        match command {
+            Command::SetPaused(on) => self.set_paused(on),
+            Command::SetDelay(seconds) => self.set_delay(seconds),
+            Command::SetGameHdr { exe, on } => self.set_game_hdr(&exe, on),
+            Command::Exit => {}                                        // never comes here: see the free `send`
+            Command::ScanForGames => {}                                // slice 4, discovery
+            Command::SetSdrWhileRecording(_) => {}                     // slice 5, recording
+            Command::SetArea { .. } | Command::SetStretch { .. } => {} // slice 6, resolutions
+            Command::SetBrightness { .. } => {}                        // slice 7, brightness
+            Command::SetStartWithWindows(_) => {}                      // the join slice, with the Settings tab
+            Command::InstallUpdate => {}                               // the updater's
+        }
+    }
+
+    // ---- game tracking ----
+
+    fn hdr_running(&self) -> bool {
+        self.running.iter().any(|r| self.listed.contains(&r.name))
+    }
+
+    /// Follows a running game: HDR now, back once it closes.
+    fn track(&mut self, pid: u32, name: &str) {
+        let watch = scan::watch_exit(pid);
+        let watched = watch.is_some();
+        self.running.push(Running {
+            pid,
+            name: name.to_string(),
+            watch,
+        });
+        // How long it has been running: its start time, or, for a game Windows won't let the app open, the time
+        // since the last look at the process list that didn't have it.
+        let real = scan::age_seconds(pid);
+        let absent = self.absent_at.get(&pid).copied().unwrap_or(-1);
+        let age = scan::age_ms(real, self.now_ms(), absent);
+        let listed = self.listed.contains(name);
+        self.log(
+            "scan-detected",
+            &[
+                kv("pid", pid),
+                kv("exe", name),
+                kv("ageMs", &scan::age_text(age)),
+                kv("ageFrom", scan::age_source(real, absent)),
+                kv("scanEveryMs", self.scan_ms),
+                kv("hdrListed", listed),
+                kv("profiled", false),
+                kv("exitWatched", watched),
+                kv("running", self.running.len()),
+                kv("steamPending", false),
+                kv("graceRunning", self.grace.is_some()),
+            ],
+        );
+
+        self.stop_grace();
+        let late = scan::late(age, self.note_launch(name));
+        let hdr = listed && self.switch_on(Some(name));
+        if hdr && late && self.hinted.insert(name.to_string()) {
+            let game = self.display_name(name);
+            self.hint(&format!(
+                "HDR came on after {game} started. If HDR is greyed out in the game, restart it."
+            ));
+        }
+        if hdr && late {
+            let outcome = format!(
+                "the switch came after the game had started (more than {} ms, or for an unknown time): 'restart the game' is said once per game",
+                scan::LATE_MS
+            );
+            self.log(
+                "late",
+                &[
+                    kv("exe", name),
+                    kv("ageMs", &scan::age_text(age)),
+                    kv("hdrSwitched", hdr),
+                    kv("modeSwitched", false),
+                    then(&outcome),
+                ],
+            );
+        }
+        self.log(
+            "tracked",
+            &[
+                kv("pid", pid),
+                kv("exe", name),
+                kv("hdrSwitched", hdr),
+                kv("modeSwitched", false),
+                kv("ours", NOTHING),
+                kv("hdr", &self.hdr_text()),
+            ],
+        );
+        self.start_grace(); // says why what is switched stays, when a second game starts
+        self.update_tray();
+    }
+
+    /// A game's process appeared: a new start gets every notice again. True if this process is the one Steam's Play
+    /// already switched for, which nothing is yet.
+    fn note_launch(&mut self, name: &str) -> bool {
+        let others = self.running.iter().filter(|r| r.name == name).count() as i32 - 1; // track has added this one already
+        let fresh = scan::new_launch(false, others);
+        if fresh {
+            self.notices.launch(name);
+            self.tries.clear_prefix(&format!("on|{name}|")); // HDR on its screen gets its tries again
+        }
+        self.log(
+            "launch",
+            &[
+                kv("game", name),
+                kv("from", "process"),
+                kv("steamStartedIt", false),
+                kv("othersRunning", others),
+                then(if fresh {
+                    "a new start: its notices are shown again if they come up"
+                } else {
+                    "not a new start: notices already shown stay quiet"
+                }),
+            ],
+        );
+        false
+    }
+
+    /// Starts the grace period if something this app switched is no longer needed.
+    fn start_grace(&mut self) {
+        let hdr_running = self.hdr_running();
+        let needs_settling = !self.owned.is_empty() && !hdr_running;
+        if !needs_settling || self.grace.is_some() {
+            if !self.owned.is_empty() {
+                // Something is switched, and stays: say why.
+                self.log(
+                    "grace-skip",
+                    &[
+                        kv("ours", NOTHING),
+                        kv("hdrOwned", self.owned.len()),
+                        kv("hdrRunning", hdr_running),
+                        kv("profiledRunning", false),
+                        then(if needs_settling {
+                            "already counting down"
+                        } else {
+                            "still needed by a running game"
+                        }),
+                    ],
+                );
+            }
+            return;
+        }
+        tray::set_timer(GRACE, self.delay as u32 * 1000);
+        self.grace = Some(Instant::now());
+        self.log(
+            "grace-start",
+            &[
+                kv("seconds", self.delay),
+                kv("for", "SDR"),
+                kv("ours", NOTHING),
+                kv("hdrOwned", self.owned.len()),
+                kv("running", self.running.len()),
+            ],
+        );
+    }
+
+    fn stop_grace(&mut self) {
+        tray::kill_timer(GRACE);
+        self.grace = None;
+    }
+
+    fn exited(&mut self, pid: u32) {
+        let Some(at) = self.running.iter().position(|r| r.pid == pid) else {
+            return;
+        };
+        let gone = self.running.remove(at);
+        self.log(
+            "game-exit",
+            &[
+                kv("pid", pid),
+                kv("exe", &gone.name),
+                kv("running", self.running.len()),
+                kv("hdrRunning", self.hdr_running()),
+                kv("profiledRunning", false),
+                kv("ours", NOTHING),
+            ],
+        );
+        if let Some(watch) = gone.watch {
+            watch.stop();
+        }
+        self.start_grace();
+        self.update_tray();
+    }
+
+    /// After the grace period: whatever no running game needs any more goes back.
+    fn settle(&mut self) {
+        let hdr_running = self.hdr_running();
+        let hdr_back = !hdr_running && !self.owned.is_empty();
+        self.log(
+            "settle",
+            &[
+                kv("hdrBack", hdr_back),
+                kv("modeBack", false),
+                kv("ours", NOTHING),
+                kv("running", self.running.len()),
+                kv("hdrRunning", hdr_running),
+                kv("profiledRunning", false),
+                kv("strayScaling", -1),
+            ],
+        );
+        if hdr_back {
+            self.all_to_sdr(false);
+        }
+        if self.running.is_empty() {
+            self.notice = None;
+        }
+        self.update_tray();
+    }
+
+    // ---- the scan ----
+
+    /// The timer's tick: the process list every time, the rest once a second.
+    fn scan_tick(&mut self) {
+        self.rescan();
+        let now = self.now_ms();
+        if scan::chores_due(now, self.last_chores) {
+            self.last_chores = now;
+            self.follow_game_screens();
+            self.retry_sdr();
+        }
+        self.set_scan_rate();
+    }
+
+    fn set_scan_rate(&mut self) {
+        let ms = scan::scan_interval(self.listed.len() as i32, self.running.len() as i32, self.paused);
+        if ms == self.scan_ms {
+            return;
+        }
+        self.log(
+            "scan-rate",
+            &[
+                kv("everyMs", ms),
+                kv("was", self.scan_ms),
+                kv("gamesOnLists", self.listed.len()),
+                kv("running", self.running.len()),
+                kv("paused", self.paused),
+                then(if ms == scan::FAST_SCAN_MS {
+                    "no game runs: looking for one four times a second"
+                } else {
+                    "once a second (a game runs, the app is paused, or the lists are empty)"
+                }),
+            ],
+        );
+        self.scan_ms = ms;
+        tray::set_timer(SCAN, ms);
+    }
+
+    /// Spots games as soon as their process starts, while they are still loading and long before their window
+    /// shows, so HDR is on by the time the game asks Windows about it. The list holds only names and ids, and
+    /// what it is read into is kept between looks, so a look is cheap.
+    // The C# app guards this against a look further up the stack; `with` already keeps a second piece of work out.
+    fn rescan(&mut self) {
+        let unwaitable = self.running.iter().any(|r| r.watch.is_none());
+        if self.listed.is_empty() && !unwaitable {
+            self.absent_at.clear(); // not looking: whatever is found when it starts again was there for an unknown time
+            self.last_scan_at = -1;
+            return;
+        }
+        let (now, last) = (self.now_ms(), self.last_scan_at);
+        self.procs.snapshot();
+        let list = std::mem::take(&mut self.procs.list); // handed back below: `track` needs the whole engine
+        for (pid, name) in &list {
+            self.absent_at.entry(*pid).or_insert(last); // new since the last look (-1: this is the first)
+            if self.listed.contains(&**name) && !self.running.iter().any(|r| r.pid == *pid) {
+                self.track(*pid, name);
+            }
+        }
+        if self.absent_at.len() != list.len() {
+            // Some ended: forgotten, so a process id used again counts as new.
+            let alive: HashSet<u32> = list.iter().map(|p| p.0).collect();
+            self.absent_at.retain(|pid, _| alive.contains(pid));
+        }
+        self.last_scan_at = now;
+        if unwaitable {
+            let unwatched = self.running.iter().filter(|r| r.watch.is_none());
+            let ended: Vec<u32> = unwatched.map(|r| r.pid).filter(|pid| !list.iter().any(|p| p.0 == *pid)).collect();
+            for pid in ended {
+                self.exited(pid);
+            }
+        }
+        self.procs.list = list;
+    }
+
+    /// Stops following running games that were taken off the list.
+    fn forget_removed(&mut self) {
+        let removed: Vec<u32> = self
+            .running
+            .iter()
+            .filter(|r| !self.listed.contains(&r.name))
+            .map(|r| r.pid)
+            .collect();
+        for pid in removed {
+            self.exited(pid);
+        }
+    }
+
+    // ---- HDR ----
+
+    /// The HDR-capable display a game goes on: the one it was on last time, or the main one.
+    fn hdr_display_for(&self, game: Option<&str>) -> Option<Display> {
+        let all = hdr::all(&self.app.data);
+        let remembered = game.and_then(|game| self.screens.get(game));
+        let last = remembered.and_then(|gdi| all.iter().find(|d| d.gdi == *gdi && d.supported));
+        last.or_else(|| hdr::primary(&all, &hdr::primary_gdi(&self.app.data))).cloned()
+    }
+
+    /// True if HDR was switched on just now: on the screen the game was on last time, or the main one. No game:
+    /// the first running one from the list.
+    fn switch_on(&mut self, game: Option<&str>) -> bool {
+        if self.paused {
+            self.log("hdr-on", &[kv("game", game), then("skipped (paused)")]);
+            return false;
+        }
+        let first = self
+            .running
+            .iter()
+            .map(|r| r.name.as_str())
+            .find(|name| self.listed.contains(*name));
+        let outcome = match self.hdr_display_for(game.or(first)) {
+            None => Err((None, "skipped (no display that can do HDR)")),
+            Some(display) if display.on => Err((Some(display), "skipped (HDR already on: not ours to switch back)")),
+            Some(display) => Ok(display),
+        };
+        let display = match outcome {
+            Ok(display) => display,
+            Err((display, why)) => {
+                self.log(
+                    "hdr-on",
+                    &[kv("game", game), kv("display", display.as_ref().map(|d| &d.gdi)), then(why)],
+                );
+                return false;
+            }
+        };
+        let switched = hdr::set(&self.app.data, &display, true);
+        self.log(
+            "hdr-on",
+            &[
+                kv("game", game),
+                kv("display", &display.gdi),
+                kv("inOurMode", false),
+                then(if switched { "on" } else { "failed (Windows refused)" }),
+            ],
+        );
+        if switched {
+            self.own(display);
+        }
+        switched
+    }
+
+    /// HDR this app has just switched on: remembered, also in hdr.state.
+    fn own(&mut self, mut display: Display) {
+        if self.owned.iter().any(|o| o.same(&display)) {
+            return;
+        }
+        if display.path.is_empty() {
+            display.path = hdr::names(&self.app.data, &display).1; // who it is after a reboot
+        }
+        self.owned.push(display);
+        save_owned(self.app, &self.owned);
+    }
+
+    /// HDR this app has just switched off again.
+    fn disown(&mut self, display: &Display) {
+        let before = self.owned.len();
+        self.owned.retain(|o| !o.same(display));
+        if self.owned.len() != before {
+            save_owned(self.app, &self.owned);
+        }
+    }
+
+    /// Every display this app switched to HDR goes back to SDR. One Windows refuses to switch back stays this
+    /// app's (HDR is still on there, and still ours to switch off): the scan tries again, a few times. from_scan:
+    /// this is such a retry.
+    fn all_to_sdr(&mut self, from_scan: bool) {
+        let before = self.owned.len();
+        let (app, tries) = (self.app, &mut self.tries);
+        self.owned
+            .retain(|display| !to_sdr(app, tries, display, NO_LONGER_NEEDED, from_scan));
+        if self.owned.len() != before || !from_scan {
+            save_owned(self.app, &self.owned);
+        }
+    }
+
+    /// A previous run ended while it had HDR on: each display in hdr.state that still has HDR on is this app's
+    /// again. One with HDR off now (switched by hand, or gone) is dropped. HDR that isn't listed was never this
+    /// app's and stays as it is.
+    fn recover_hdr(&mut self) {
+        let data = &self.app.data;
+        // No file, or one that can't be read: nothing was left on.
+        let Ok(bytes) = std::fs::read(data.dir.join("hdr.state")) else {
+            return;
+        };
+        // Why: .NET's File.ReadAllText turns bytes that aren't UTF-8 into U+FFFD and drops a byte order mark.
+        let text = String::from_utf8_lossy(&bytes);
+        let ids = hdr::parse_hdr_state(text.trim_start_matches('\u{feff}'));
+        for mut display in hdr::all(data).into_iter().filter(|d| d.on) {
+            if display.path.is_empty() {
+                display.path = hdr::names(data, &display).1;
+            }
+            if ids.iter().any(|id| display.is(id)) && !self.owned.iter().any(|o| o.same(&display)) {
+                self.owned.push(display);
+            }
+        }
+        self.log(
+            "recover-hdr",
+            &[
+                kv("listed", ids.len()),
+                kv("takenBack", self.owned.len()),
+                kv("hdr", &self.hdr_text()),
+                then(if self.owned.is_empty() {
+                    "nothing to take back (HDR is off there now, or the display is gone)"
+                } else {
+                    "HDR left on by a previous run is this app's again"
+                }),
+            ],
+        );
+        save_owned(self.app, &self.owned); // only what was taken back stays listed
+    }
+
+    /// The scan: a display that wouldn't go back to SDR is tried again, while nothing wants HDR on it.
+    fn retry_sdr(&mut self) {
+        if self.owned.is_empty() || !self.tries.any_left("off|") {
+            return;
+        }
+        let wanted = !self.paused && (self.hdr_running() || self.grace.is_some());
+        if wanted {
+            return;
+        }
+        let before = self.owned.len();
+        self.all_to_sdr(true);
+        if self.owned.len() != before {
+            self.update_tray();
+        }
+    }
+
+    // ---- the game's own screen ----
+    //
+    // HDR goes on the screen a game is on. That screen is only known once its window is up, often seconds after HDR
+    // had to be on, so a game starts with HDR on the screen it used last time (the main one the first time), and
+    // once a second its windows are looked at: a game on another screen that can do HDR gets HDR there, and a
+    // screen this app switched that no running game is on goes back to SDR.
+
+    fn follow_game_screens(&mut self) {
+        // The HDR games, and the screen each one's window is on (None: no window yet).
+        let (mut hdr_games, mut on) = (Vec::new(), Vec::new());
+        for at in 0..self.running.len() {
+            let (pid, name) = (self.running[at].pid, self.running[at].name.clone());
+            let screen = scan::window_screen(pid);
+            if let Some(screen) = &screen {
+                self.remember_screen(&name, screen); // for its next start
+            }
+            if self.listed.contains(&name) {
+                hdr_games.push(name);
+                on.push(screen);
+            }
+        }
+        if !self.paused && !hdr_games.is_empty() {
+            self.follow_hdr_screens(&hdr_games, &on);
+        }
+    }
+
+    fn follow_hdr_screens(&mut self, hdr_games: &[String], screens: &[Option<String>]) {
+        const WHY: &str = "the game's window is on this screen";
+        let data = &self.app.data;
+        let (on, off) = hdr::plan_screens(screens, &hdr::all(data), &self.owned);
+        let mut changed = false;
+        for display in on {
+            // Windows may refuse: tried a few times for this game on this screen, then said once and left alone
+            // until the game is next started.
+            let at = screens.iter().position(|screen| screen.as_deref() == Some(&display.gdi));
+            let game = at.map_or("", |at| hdr_games[at].as_str());
+            let key = format!("on|{game}|{}", display.key());
+            if !self.tries.may(&key) {
+                continue;
+            }
+            let start = [kv("game", game), kv("display", &display.gdi), kv("why", WHY)];
+            if hdr::set(data, &display, true) {
+                self.tries.clear(&key);
+                self.log("hdr-on", &[start.join(" "), kv("inOurMode", false), then("on")]);
+                self.own(display);
+                changed = true;
+                continue;
+            }
+            let failures = self.tries.fail(&key);
+            let again = self.tries.may(&key);
+            let outcome = if again {
+                "FAILED (Windows refused): tried again in a second".to_string()
+            } else {
+                format!(
+                    "FAILED (Windows refused {HDR_TRIES} times): not tried again for this game on this screen until the game is next started"
+                )
+            };
+            self.log(
+                "hdr-on",
+                &[start.join(" "), kv("try", &format!("{failures}/{HDR_TRIES}")), then(&outcome)],
+            );
+            if !again && !game.is_empty() {
+                let text = format!(
+                    "Couldn't switch HDR on for {} on the screen it is on: Windows refused. It is tried again when the game is next started.",
+                    self.display_name(game)
+                );
+                self.problem(game, "hdr-screen", &text);
+            }
+        }
+        for display in off {
+            // Refused a few times already: left for the next settle. Refused now: HDR is still on, and still ours.
+            if to_sdr(self.app, &mut self.tries, &display, "no running game is on this screen", true) {
+                self.disown(&display);
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_tray();
+        }
+    }
+
+    fn remember_screen(&mut self, game: &str, screen: &str) {
+        if self.screens.get(game).is_some_and(|was| was == screen) {
+            return;
+        }
+        self.screens.insert(game.to_string(), screen.to_string());
+        self.app.data.write_screen(game, screen);
+    }
+
+    // ---- telling the user ----
+
+    /// Something is wrong with a game's own switch: a notification the first time this reason comes up since the
+    /// game was started, and the text kept for the game's page either way.
+    fn problem(&mut self, game: &str, reason: &str, text: &str) {
+        if self.notices.tell(game, reason, text) {
+            self.hint(text);
+        } else {
+            let outcome = "not notified again (said once since this game was started): kept on the game's page";
+            self.log(
+                "hint-kept",
+                &[kv("game", game), kv("reason", reason), kv("text", text), then(outcome)],
+            );
+        }
+    }
+
+    /// A setup hint: a notification that also stays in the flyout's status card.
+    fn hint(&mut self, text: &str) {
+        self.notice = Some(text.to_string());
+        self.log("hint", &[kv("text", text)]);
+        tray::notify(text);
+    }
+
+    // ---- pause and the wait before SDR ----
+
+    /// Paused: what this app switched goes back at once and nothing switches until it is resumed. Games are still
+    /// followed meanwhile, so resuming switches for the ones that are running.
+    pub fn set_paused(&mut self, on: bool) {
+        if on == self.paused {
+            return;
+        }
+        self.paused = on;
+        self.log(
+            if on { "pause" } else { "resume" },
+            &[
+                kv("ours", NOTHING),
+                kv("hdrOwned", self.owned.len()),
+                kv("running", self.running.len()),
+                then(if on {
+                    "everything this app switched goes back now"
+                } else {
+                    "switching again for the games that run"
+                }),
+            ],
+        );
+        if on {
+            self.stop_grace();
+            self.all_to_sdr(false);
+            tray::notify(&format!(
+                "Paused: HDR and resolutions stay as they are until you resume ({HOTKEY_TEXT})."
+            ));
+        } else {
+            if self.hdr_running() {
+                self.switch_on(None);
+            }
+            tray::notify("Resumed.");
+        }
+        self.update_tray();
+    }
+
+    fn set_delay(&mut self, seconds: i32) {
+        self.delay = valid_delay(seconds);
+        self.app.data.write_int("SdrDelay", self.delay);
+        if self.grace.is_some() {
+            // The countdown starts again at the new length.
+            tray::set_timer(GRACE, self.delay as u32 * 1000);
+            self.grace = Some(Instant::now());
+        }
+    }
+
+    // ---- the game list ----
+
+    fn load_list(&mut self) {
+        self.list.load(&self.app.data.dir.join("games.txt"), &self.app.guard);
+        self.listed = self.list.games.iter().cloned().collect();
+    }
+
+    /// The flyout's switch for a game: onto the list, or onto the "never" list so the next scan doesn't add it again.
+    fn set_game_hdr(&mut self, exe: &str, on: bool) {
+        let name = exe.to_string();
+        let (to, from) = if on {
+            (&mut self.list.games, &mut self.list.excluded)
+        } else {
+            (&mut self.list.excluded, &mut self.list.games)
+        };
+        from.retain(|listed| *listed != name);
+        if !to.contains(&name) {
+            to.push(name.clone());
+        }
+        if on {
+            self.list.labels.entry(name).or_insert_with(|| "added by hand".to_string());
+        }
+        self.list.save(&self.app.data.dir.join("games.txt"), &self.app.guard);
+        self.listed = self.list.games.iter().cloned().collect();
+        if on {
+            self.rescan();
+        } else {
+            self.forget_removed();
+        }
+    }
+
+    /// "Dying Light: The Beast" (the launcher's name without "Steam: "), or "game.exe".
+    fn display_name(&self, name: &str) -> String {
+        let label = self.list.labels.get(name).filter(|label| !label.is_empty());
+        let Some(label) = label.filter(|label| *label != name && *label != "added by hand") else {
+            return format!("{name}.exe");
+        };
+        // Why: the C# app looks for ": " within the first ten UTF-16 units, where a launcher's name ends.
+        match label.find(": ") {
+            Some(colon) if (1..10).contains(&label[..colon].encode_utf16().count()) => label[colon + 2..].to_string(),
+            _ => label.clone(),
+        }
+    }
+
+    // ---- the tray ----
+
+    /// "HDR on – Dying Light: The Beast", "Waiting for a game", …: the tray icon's tooltip.
+    fn status_text(&self, displays: &[Display]) -> String {
+        if self.paused {
+            return format!("Paused – {HOTKEY_TEXT} resumes");
+        }
+        let mut hdr_games: Vec<String> = Vec::new();
+        for game in self.running.iter().filter(|r| self.listed.contains(&r.name)) {
+            let name = self.display_name(&game.name);
+            if !hdr_games.contains(&name) {
+                hdr_games.push(name);
+            }
+        }
+        if !displays.iter().any(|d| d.supported) {
+            "No HDR display".to_string()
+        } else if !hdr_games.is_empty() {
+            format!("HDR on – {}", hdr_games.join(", "))
+        } else if displays.iter().any(|d| d.on) {
+            "HDR is on".to_string()
+        } else {
+            "Waiting for a game".to_string()
+        }
+    }
+
+    /// Every change of state comes through here.
+    fn update_tray(&mut self) {
+        let displays = hdr::all(&self.app.data);
+        let tip = tray::tooltip(VERSION, &self.status_text(&displays));
+        tray::show(displays.iter().any(|d| d.on), &tip);
+        self.sync_due = true;
+    }
+
+    // ---- the log ----
+
+    /// Every display's HDR: "\\.\DISPLAY1:on:ours,\\.\DISPLAY2:off,\\.\DISPLAY3:unsupported".
+    fn hdr_text(&self) -> String {
+        let all = hdr::all(&self.app.data);
+        if all.is_empty() {
+            return "none".to_string();
+        }
+        let one = |d: &Display| {
+            let state = if !d.supported {
+                "unsupported"
+            } else if d.on {
+                "on"
+            } else {
+                "off"
+            };
+            let ours = if self.owned.iter().any(|o| o.same(d)) { ":ours" } else { "" };
+            format!("{}:{state}{ours}", d.gdi)
+        };
+        all.iter().map(one).collect::<Vec<_>>().join(",")
+    }
+
+    /// The state the display-change, power and session lines carry. The pairs about the display's mode come with
+    /// the resolutions.
+    fn state(&self) -> String {
+        [
+            kv("display", &hdr::primary_gdi(&self.app.data)),
+            kv("ours", NOTHING),
+            kv("inOurMode", false),
+            kv("stretchLost", false),
+            kv("profiledRunning", false),
+            kv("running", self.running.len()),
+            kv("paused", self.paused),
+            kv("hdr", &self.hdr_text()),
+        ]
+        .join(" ")
+    }
+
+    // ---- the ways out ----
+
+    /// Exit: SDR again, whatever is still running.
+    pub fn exit(&mut self) {
+        self.log(
+            "exit",
+            &[
+                kv("ours", NOTHING),
+                kv("hdrOwned", self.owned.len()),
+                kv("running", self.running.len()),
+                then("putting back whatever is still switched"),
+            ],
+        );
+        for timer in [SCAN, GRACE, RELOAD] {
+            tray::kill_timer(timer);
+        }
+        self.grace = None;
+        for game in self.running.drain(..) {
+            if let Some(watch) = game.watch {
+                watch.stop();
+            }
+        }
+        self.settle();
+    }
+
+    // ---- what the flyout shows ----
+
+    /// Everything the flyout shows, read afresh. Changes nothing.
+    fn snapshot(&self) -> Snapshot {
+        let data = &self.app.data;
+        let displays = hdr::all(data);
+        let primary = hdr::primary_gdi(data);
+        let connected: Vec<String> = displays.iter().map(|d| d.gdi.clone()).collect();
+        let file = |name: &str| data.dir.join(name).display().to_string();
+        let name_of = |d: &Display| hdr::names(data, d).0;
+
+        // The game Live is about: one with HDR first, else the first.
+        let mut running = self.running.iter().map(|r| &r.name);
+        let game = running.clone().find(|name| self.listed.contains(*name)).or_else(|| running.next());
+        let left = |since: Instant| (i64::from(self.delay) * 1000 - since.elapsed().as_millis() as i64).max(0) as i32;
+
+        let listed = self.list.games.iter().map(|exe| (exe, true));
+        let games = listed
+            .chain(self.list.excluded.iter().map(|exe| (exe, false)))
+            .map(|(exe, hdr)| contract::Game {
+                exe: exe.clone(),
+                name: self.display_name(exe),
+                label: self.list.labels.get(exe).cloned().unwrap_or_default(),
+                hdr,
+                running: self.running.iter().any(|r| r.name == *exe),
+                problem: self.notices.latest(exe).map(str::to_string),
+                display: target_display(self.screens.get(exe).map(String::as_str), &primary, &connected).0,
+                ..Default::default()
+            });
+
+        Snapshot {
+            app: AppInfo {
+                version: VERSION.to_string(),
+                hotkey_text: HOTKEY_TEXT.to_string(),
+                hotkey_registered: self.hotkey,
+                data_dir: data.dir.display().to_string(),
+                games_file: file("games.txt"),
+                resolutions_file: file("resolutions.txt"),
+                brightness_file: file("brightness.txt"),
+                switch_log_file: file("display.log"),
+            },
+            settings: Settings {
+                delay_secs: self.delay,
+                ..Default::default()
+            },
+            live: Live {
+                paused: self.paused,
+                hdr_supported: displays.iter().any(|d| d.supported),
+                hdr_on: displays.iter().any(|d| d.on),
+                hdr_ours: !self.owned.is_empty(),
+                game: game.cloned(),
+                screen: self.owned.first().and_then(name_of),
+                grace_left_ms: self.grace.map(left),
+                ..Default::default()
+            },
+            games: games.collect(),
+            displays: displays
+                .iter()
+                .map(|d| contract::Display {
+                    gdi: d.gdi.clone(),
+                    name: name_of(d).unwrap_or_default(),
+                    primary: d.gdi == primary,
+                    ..Default::default()
+                })
+                .collect(),
+            notice: self.notice.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::DELAY_CHOICES;
+    use crate::prop;
+
+    const D1: &str = r"\\.\DISPLAY1";
+    const D2: &str = r"\\.\DISPLAY2";
+    const D3: &str = r"\\.\DISPLAY3";
+    const D4: &str = r"\\.\DISPLAY4";
+
+    fn two_screens() -> Vec<String> {
+        vec![D1.to_string(), D2.to_string()]
+    }
+
+    #[test]
+    fn delay_cycle() {
+        assert_eq!(1, valid_delay(0), "at least 1 s");
+        assert_eq!(600, valid_delay(100000), "at most 10 minutes");
+    }
+
+    // The wait before SDR comes back is stored in the registry. Whatever is there (also a value set by hand, or
+    // nonsense), what is used is always a wait the timer can run.
+    #[test]
+    fn prop_safe_stored_delay_is_always_usable() {
+        prop::for_all(
+            "a stored wait is always one the timer can run",
+            0,
+            |g| {
+                let (any, small, choice) = (g.int(-100, 700) as i32, g.int(0, 70) as i32, g.pick(&DELAY_CHOICES));
+                g.pick(&[any, small, choice, i32::MIN, i32::MAX, 0, -1])
+            },
+            |&stored| {
+                let valid = valid_delay(stored);
+                if !(1..=600).contains(&valid) {
+                    return Some(format!("a stored {stored} is used as {valid} s"));
+                }
+                let expected = if (1..=600).contains(&stored) {
+                    stored
+                } else if stored < 1 {
+                    1
+                } else {
+                    600
+                };
+                (valid != expected).then(|| format!("a stored {stored} became {valid}"))
+            },
+        );
+    }
+
+    #[test]
+    fn target_display_is_the_games_screen() {
+        let (target, why) = target_display(Some(D2), D1, &two_screens());
+        assert_eq!(D2, target, "the screen the game was on last time");
+        assert_eq!("games-screen(remembered)", why, "why: remembered");
+        let (target, why) = target_display(Some(D1), D1, &two_screens());
+        assert_eq!(D1, target, "remembered, and it is the main one");
+        assert_eq!("games-screen(remembered,primary)", why, "why: remembered and primary");
+    }
+
+    #[test]
+    fn target_display_falls_back_to_the_main_display() {
+        let (target, why) = target_display(None, D1, &two_screens());
+        assert_eq!(D1, target, "never seen: the main display");
+        assert_eq!("primary(no-remembered-screen)", why, "why: nothing remembered");
+        assert_eq!(D1, target_display(Some(""), D1, &two_screens()).0, "an empty memory is none");
+        let (target, why) = target_display(Some(D3), D1, &two_screens());
+        assert_eq!(D1, target, "its screen is unplugged: the main display");
+        assert_eq!(r"primary(remembered=\\.\DISPLAY3,not-connected)", why, "why: not connected");
+        assert_eq!(
+            D2,
+            target_display(Some(D3), D2, &two_screens()).0,
+            "the main display is whichever Windows says, not the first"
+        );
+        // The C# check's "no list of screens" (a null list) is an empty one here.
+        assert_eq!(D1, target_display(Some(D2), D1, &[]).0, "no screens: the main display");
+    }
+
+    // With two screens the competitive mode went on the display HDR would pick, not the game's (4feec3b). Whatever a
+    // game remembers and whatever is plugged in: its mode goes on the screen it was on last time if that is
+    // connected, and on the main display otherwise, never on any third one.
+    #[test]
+    fn prop_sw_target_is_the_games_screen_or_the_main_one() {
+        const SCREENS: [&str; 4] = [D1, D2, D3, D4];
+        prop::for_all(
+            "the mode's display is the game's last screen if connected, else the main display, never another",
+            0,
+            |g| {
+                let connected: Vec<String> = SCREENS.iter().filter(|_| g.bool()).map(|s| s.to_string()).collect();
+                let remembered = g.pick(&[None, Some(""), Some(D1), Some(D2), Some(D3), Some(D4)]);
+                (remembered, g.pick(&SCREENS), if g.one_in(10) { Vec::new() } else { connected })
+            },
+            |(remembered, primary, connected)| {
+                let (target, why) = target_display(*remembered, primary, connected);
+                let there = remembered.is_some_and(|screen| !screen.is_empty() && connected.iter().any(|c| c == screen));
+                if target != if there { remembered.unwrap_or_default() } else { *primary } {
+                    return Some(format!("goes on {target}"));
+                }
+                (!why.starts_with(if there { "games-screen" } else { "primary" })).then(|| format!("the log says: {why}"))
+            },
+        );
+    }
+
+    #[test]
+    fn notices_once_per_launch() {
+        let mut n = Notices::default();
+        assert!(n.tell("cs2.exe", "missing", "No 2368 × 1332"), "the first time: notify");
+        assert!(
+            !n.tell("cs2.exe", "missing", "No 2368 × 1332"),
+            "the same reason again in this launch: quiet"
+        );
+        assert!(
+            n.tell("cs2.exe", "refused", "Couldn't switch"),
+            "another reason isn't silenced by the first (they used to share one key)"
+        );
+        assert!(n.tell("valorant.exe", "missing", "No 1776 × 1332"), "another game has its own");
+        n.launch("cs2.exe");
+        assert!(
+            n.tell("cs2.exe", "missing", "No 2368 × 1332"),
+            "the game was started again: said again"
+        );
+        assert!(n.tell("cs2.exe", "refused", "Couldn't switch"), "every reason of that game");
+        assert!(
+            !n.tell("valorant.exe", "missing", "No 1776 × 1332"),
+            "the other game wasn't started again: still quiet"
+        );
+        n.launch("CS2.EXE");
+        assert!(n.tell("cs2.exe", "missing", "x"), "names are compared without case");
+        n.launch("cs2");
+        assert!(
+            !n.tell("cs2.exe", "missing", "x"),
+            "a name that only starts the same is another game"
+        );
+    }
+
+    #[test]
+    fn notices_latest_stays_until_next_switch() {
+        let mut n = Notices::default();
+        assert_eq!(None, n.latest("cs2.exe"), "nothing said yet");
+        n.tell("cs2.exe", "missing", "first");
+        n.tell("cs2.exe", "missing", "second");
+        assert_eq!(
+            Some("second"),
+            n.latest("cs2.exe"),
+            "the latest is kept even when it wasn't notified"
+        );
+        n.launch("cs2.exe");
+        assert_eq!(
+            Some("second"),
+            n.latest("cs2.exe"),
+            "a new start alone doesn't remove it: the switch may fail again"
+        );
+        n.clear("cs2.exe");
+        assert_eq!(None, n.latest("cs2.exe"), "a new switch begins: gone, unless it comes up again");
+        n.tell("cs2.exe", "missing", "third");
+        assert_eq!(Some("third"), n.latest("cs2.exe"), "and kept again");
+        n.forget("cs2.exe");
+        assert_eq!(None, n.latest("cs2.exe"), "the profile changed: nothing kept");
+        assert!(n.tell("cs2.exe", "missing", "x"), "and everything is said again");
+        assert_eq!(None, n.latest("valorant.exe"), "another game's page shows nothing of it");
+    }
+
+    // Notices shared one key and were said once per session instead of once per start of the game (ccdc640). For any
+    // interleaving of games, reasons and new starts: a reason is notified exactly when it hasn't been said for that
+    // game since the game was last started; one game's start brings back only its own; and the latest text stays on
+    // the game's page until the next switch for it.
+    #[test]
+    fn prop_sw_notices_once_per_start() {
+        const GAMES: [&str; 5] = ["cs2", "cs2.exe", "CS2", "valorant", "Valorant"];
+        const REASONS: [&str; 6] = ["missing", "no-stretch", "rate", "reset", "own", "OWN"];
+        prop::for_all(
+            "each reason is notified once per start of its game, whatever else is said and started in between",
+            0,
+            |g| g.list(1, 80, |g| (g.pick(&[0, 0, 0, 0, 1, 2]), g.int(0, 4) as usize, g.int(0, 5) as usize)),
+            |ops| {
+                let mut n = Notices::default();
+                let mut said: HashSet<String> = HashSet::new();
+                let mut latest: HashMap<String, String> = HashMap::new();
+                for (step, &(op, game, reason)) in ops.iter().enumerate() {
+                    let (step, game, reason) = (step + 1, GAMES[game], REASONS[reason]);
+                    let key = game.to_lowercase();
+                    match op {
+                        0 => {
+                            let text = format!("text {step}");
+                            let expected = said.insert(format!("{key}/{}", reason.to_lowercase()));
+                            if n.tell(game, reason, &text) != expected {
+                                let what = if expected {
+                                    "wasn't notified, though it hasn't been said since the game started"
+                                } else {
+                                    "was notified again in the same start"
+                                };
+                                return Some(format!("step {step}: {reason} for {game} {what}"));
+                            }
+                            latest.insert(key, text);
+                        }
+                        1 => {
+                            n.launch(game);
+                            said.retain(|k| !k.starts_with(&format!("{key}/")));
+                        }
+                        _ => {
+                            n.clear(game);
+                            latest.remove(&key);
+                        }
+                    }
+                    for name in GAMES {
+                        let kept = latest.get(&name.to_lowercase()).map(String::as_str);
+                        if n.latest(name) != kept {
+                            return Some(format!(
+                                "step {step}: the page of {name} shows {:?}, expected {kept:?}",
+                                n.latest(name)
+                            ));
+                        }
+                    }
+                }
+                None
+            },
+        );
+    }
+}
+
+/// The engine at work, on made-up displays, programs and a registry of the check's own (see hdr.rs, scan.rs and
+/// data.rs): what it switches, and the lines it writes, which are the C# app's for the same events.
+#[cfg(all(test, not(windows)))]
+mod runs {
+    use std::cell::Cell;
+    use std::fs;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::guard::Guard;
+    use crate::scan::sim::{Program, RUNNING};
+    use crate::switchlog::SwitchLog;
+    use crate::testkit::{starts_like, TempDir, MILLIS};
+    use crate::tray::sim::{HOTKEY_TAKEN, NOTIFIED, SHOWN, TIMERS};
+
+    const LG: &str = r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG 27GR95QE|hdr primary";
+    const DELL: &str = r"\\.\DISPLAY2|\\?\DISPLAY#DEL#2|Dell U2723QE|hdr";
+    const CS2: &str = "cs2.exe                             # Steam: Counter-Strike 2";
+    const SLOW: &str = "once a second (a game runs, the app is paused, or the lists are empty)";
+    const FAST: &str = "no game runs: looking for one four times a second";
+    const OFF_1: &str = r#"hdr-off display=\\.\DISPLAY1 why="nothing needs HDR on it any more" by=event try=- -> off"#;
+
+    /// A data folder with its lists and displays, and what the engine wrote to display.log since it was last asked.
+    struct Rig {
+        dir: TempDir,
+        app: &'static App,
+        read: Cell<usize>,
+    }
+
+    fn setup(games: &[&str], displays: &[&str]) -> Rig {
+        let dir = TempDir::new();
+        fs::write(dir.join("games.txt"), games.join("\r\n")).unwrap();
+        fs::write(dir.join("displays.fake"), displays.join("\r\n")).unwrap();
+        // The app is shared for the life of a process; a check's own is small and simply never freed.
+        let app = Box::leak(Box::new(App {
+            data: crate::data::locate(Some(dir.join("").into_os_string())),
+            guard: Guard::new(dir.join("error.log")),
+            log: SwitchLog::new(dir.join("display.log")),
+            owned: Mutex::default(),
+        }));
+        let read = Cell::new(0);
+        Rig { dir, app, read }
+    }
+
+    impl Rig {
+        /// The lines written since the last call, without their time.
+        fn lines(&self) -> Vec<String> {
+            let text = crate::testkit::text_of(&self.dir.join("display.log"));
+            let all: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+            let new = &all[self.read.replace(all.len())..];
+            assert!(new.iter().all(|line| starts_like(line, MILLIS)), "every line starts with its time");
+            new.iter().map(|line| line[MILLIS.len() + 1..].to_string()).collect()
+        }
+
+        fn hdr(&self) -> Vec<bool> {
+            hdr::all(&self.app.data).iter().map(|d| d.on).collect()
+        }
+
+        fn state(&self) -> Option<String> {
+            fs::read_to_string(self.dir.join("hdr.state")).ok()
+        }
+
+        fn tip(&self) -> (bool, String) {
+            let (on, tip) = SHOWN.with_borrow(Clone::clone);
+            (on, tip.split_once('\n').unwrap().1.to_string())
+        }
+    }
+
+    fn run(programs: &[(u32, &'static str, f64, Option<&'static str>)]) {
+        RUNNING.set(
+            programs
+                .iter()
+                .map(|&(pid, exe, age, screen)| Program { pid, exe, age, screen })
+                .collect(),
+        );
+    }
+
+    fn timer(id: usize) -> Option<u32> {
+        TIMERS.with_borrow(|timers| timers.get(&id).copied())
+    }
+
+    fn said() -> Vec<String> {
+        NOTIFIED.take()
+    }
+
+    /// The names of the lines: what happened, in order.
+    fn names(lines: &[String]) -> Vec<&str> {
+        lines.iter().map(|line| line.split(' ').next().unwrap()).collect()
+    }
+
+    /// An engine with cs2 running since just now, HDR on for it on the LG.
+    fn playing() -> (Rig, Engine) {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let engine = Engine::start(rig.app);
+        assert_eq!(vec![true], rig.hdr(), "HDR is on for the game");
+        rig.lines();
+        (rig, engine)
+    }
+
+    #[test]
+    fn a_game_that_starts_is_found_and_hdr_goes_on() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[(1, "explorer.exe", 900.0, None)]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(
+            vec![
+                format!(
+                    r#"start version={VERSION} games=1 target=\\.\DISPLAY1 why="primary(a game's resolution goes on the screen the game was on last time, else here)" hdr=\\.\DISPLAY1:off"#
+                ),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines(),
+            "the app is up, and looks four times a second while no game runs"
+        );
+        assert_eq!((Some(250), None), (timer(SCAN), timer(GRACE)), "one timer ticks");
+        assert_eq!((false, "Waiting for a game".to_string()), rig.tip());
+
+        e.on_timer(SCAN);
+        assert!(rig.lines().is_empty(), "a look that finds nothing writes nothing");
+
+        run(&[(1, "explorer.exe", 900.0, None), (4120, "CS2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "scan-detected pid=4120 exe=cs2 ageMs=100 ageFrom=start-time scanEveryMs=250 hdrListed=yes profiled=no exitWatched=yes running=1 steamPending=no graceRunning=no".to_string(),
+                "launch game=cs2 from=process steamStartedIt=no othersRunning=0 -> a new start: its notices are shown again if they come up".to_string(),
+                r"hdr-on game=cs2 display=\\.\DISPLAY1 inOurMode=no -> on".to_string(),
+                r"tracked pid=4120 exe=cs2 hdrSwitched=yes modeSwitched=no ours=- hdr=\\.\DISPLAY1:on:ours".to_string(),
+                "grace-skip ours=- hdrOwned=1 hdrRunning=yes profiledRunning=no -> still needed by a running game".to_string(),
+                format!("scan-rate everyMs=1000 was=250 gamesOnLists=1 running=1 paused=no -> {SLOW}"),
+            ],
+            rig.lines(),
+            "the C# app's lines for a game found as it starts, key for key"
+        );
+        assert_eq!(vec![true], rig.hdr(), "HDR is on");
+        assert_eq!(
+            Some("\\\\?\\DISPLAY#LG#1\r\n".to_string()),
+            rig.state(),
+            "and hdr.state says whose it is"
+        );
+        assert_eq!(Some(1000), timer(SCAN), "a game runs: once a second");
+        assert_eq!((true, "HDR on – Counter-Strike 2".to_string()), rig.tip(), "the icon is amber");
+        assert!(said().is_empty(), "found as it started: nothing to say");
+        assert_eq!(rig.app.owned.lock().unwrap().len(), 1, "what a dying thread would put back");
+    }
+
+    #[test]
+    fn without_an_hdr_display_the_game_is_followed_and_nothing_switches() {
+        let rig = setup(&[CS2], &[r"\\.\DISPLAY1|||primary"]);
+        run(&[(4120, "cs2.exe", -1.0, None)]);
+        let mut e = Engine::start(rig.app);
+        let lines = rig.lines();
+        assert_eq!(
+            vec!["start", "scan-detected", "launch", "hdr-on", "tracked"],
+            names(&lines),
+            "found by the first look; the scan stays at once a second"
+        );
+        assert_eq!(
+            "scan-detected pid=4120 exe=cs2 ageMs=unknown ageFrom=none(running-before-the-first-look) scanEveryMs=1000 hdrListed=yes profiled=no exitWatched=no running=1 steamPending=no graceRunning=no",
+            lines[1],
+            "a game Windows won't open, there before the app looked"
+        );
+        assert_eq!("hdr-on game=cs2 display=- -> skipped (no display that can do HDR)", lines[3]);
+        assert_eq!(
+            r"tracked pid=4120 exe=cs2 hdrSwitched=no modeSwitched=no ours=- hdr=\\.\DISPLAY1:unsupported",
+            lines[4]
+        );
+        assert_eq!((false, "No HDR display".to_string()), rig.tip());
+        assert_eq!(None, rig.state(), "nothing switched, nothing to remember");
+
+        // Its exit can't be waited for: the once-a-second look notices it.
+        run(&[]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "game-exit pid=4120 exe=cs2 running=0 hdrRunning=no profiledRunning=no ours=-".to_string(),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines(),
+            "nothing was switched, so there is nothing to wait for"
+        );
+        assert_eq!(None, timer(GRACE));
+    }
+
+    #[test]
+    fn a_game_that_closes_gets_sdr_back_after_the_wait() {
+        let (rig, mut e) = playing();
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(
+            vec![
+                "game-exit pid=4120 exe=cs2 running=0 hdrRunning=no profiledRunning=no ours=-",
+                "grace-start seconds=3 for=SDR ours=- hdrOwned=1 running=0",
+            ],
+            rig.lines(),
+            "the wait starts at once"
+        );
+        assert_eq!(Some(3000), timer(GRACE), "three seconds");
+        assert_eq!(vec![true], rig.hdr(), "HDR stays on meanwhile");
+        let left = e.snapshot().live.grace_left_ms.expect("counting down");
+        assert!((2000..=3000).contains(&left), "the flyout counts down from {left} ms");
+
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![format!(
+                "scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"
+            )],
+            rig.lines(),
+            "no game runs: four looks a second again"
+        );
+        e.posted(tray::EXITED, 4120);
+        assert!(rig.lines().is_empty(), "an exit told twice is one exit");
+
+        e.on_timer(GRACE);
+        assert_eq!(
+            vec![
+                "grace-fire afterSeconds=3",
+                "settle hdrBack=yes modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                OFF_1,
+            ],
+            rig.lines()
+        );
+        assert_eq!(
+            (vec![false], None),
+            (rig.hdr(), rig.state()),
+            "SDR again, and nothing left to remember"
+        );
+        assert_eq!(
+            (None, Some(250)),
+            (timer(GRACE), timer(SCAN)),
+            "the wait is over; only the scan ticks"
+        );
+        assert_eq!((false, "Waiting for a game".to_string()), rig.tip());
+        assert_eq!(None, e.snapshot().live.grace_left_ms);
+        assert!(rig.app.owned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_wait_is_the_stored_one() {
+        for (stored, seconds) in [(None, 3), (Some(10), 10), (Some(0), 1), (Some(100_000), 600)] {
+            let rig = setup(&[CS2], &[LG]);
+            if let Some(stored) = stored {
+                rig.app.data.write_int("SdrDelay", stored);
+            }
+            run(&[(4120, "cs2.exe", 0.1, None)]);
+            let mut e = Engine::start(rig.app);
+            run(&[]);
+            e.posted(tray::EXITED, 4120);
+            assert_eq!(Some(seconds as u32 * 1000), timer(GRACE), "SdrDelay {stored:?}");
+            assert_eq!(
+                format!("grace-start seconds={seconds} for=SDR ours=- hdrOwned=1 running=0"),
+                rig.lines().last().unwrap().as_str()
+            );
+            assert_eq!(seconds, e.snapshot().settings.delay_secs);
+
+            // The flyout sets another: stored, and the countdown starts again at the new length.
+            e.send(Command::SetDelay(30));
+            assert_eq!((Some(30_000), Some(30)), (timer(GRACE), rig.app.data.read_int("SdrDelay")));
+            let left = e.snapshot().live.grace_left_ms.unwrap();
+            assert!((29_000..=30_000).contains(&left), "{left}");
+            e.on_timer(GRACE);
+            assert_eq!("grace-fire afterSeconds=30", rig.lines()[0]);
+            e.send(Command::SetDelay(-5));
+            assert_eq!(
+                (1, None),
+                (e.snapshot().settings.delay_secs, timer(GRACE)),
+                "never a wait the timer can't run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_game_started_again_inside_the_wait_cancels_it() {
+        let (rig, mut e) = playing();
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(Some(3000), timer(GRACE));
+        rig.lines();
+
+        run(&[(5000, "cs2.exe", 0.2, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(vec!["scan-detected", "launch", "hdr-on", "tracked", "grace-skip"], names(&lines));
+        assert!(lines[0].ends_with("running=1 steamPending=no graceRunning=yes"), "{}", lines[0]);
+        assert_eq!(
+            r"hdr-on game=cs2 display=\\.\DISPLAY1 -> skipped (HDR already on: not ours to switch back)", lines[2],
+            "HDR is still on from the first start"
+        );
+        assert_eq!(
+            "grace-skip ours=- hdrOwned=1 hdrRunning=yes profiledRunning=no -> still needed by a running game",
+            lines[4]
+        );
+        assert_eq!(None, timer(GRACE), "the wait is off");
+        assert_eq!(
+            (vec![true], 1),
+            (rig.hdr(), e.owned.len()),
+            "HDR stays on, and stays this app's to switch off"
+        );
+        e.on_timer(GRACE); // a tick that was already on its way
+        assert_eq!(vec![true], rig.hdr(), "even a late tick switches nothing while the game runs");
+    }
+
+    #[test]
+    fn a_second_game_keeps_hdr_on_until_the_last_one_closes() {
+        let rig = setup(&[CS2, "eldenring.exe"], &[LG]);
+        run(&[
+            (1, "cs2.exe", 0.1, None),
+            (2, "eldenring.exe", 0.1, None),
+            (3, "cs2.exe", 0.0, None),
+        ]);
+        let mut e = Engine::start(rig.app);
+        let lines = rig.lines();
+        assert_eq!(3, lines.iter().filter(|line| line.starts_with("scan-detected")).count());
+        assert!(
+            lines.contains(
+                &"launch game=cs2 from=process steamStartedIt=no othersRunning=1 -> not a new start: notices already shown stay quiet"
+                    .to_string()
+            ),
+            "a second process of a running game is not another start"
+        );
+        assert_eq!(
+            (true, "HDR on – Counter-Strike 2, eldenring.exe".to_string()),
+            rig.tip(),
+            "each game once"
+        );
+
+        e.posted(tray::EXITED, 1);
+        e.posted(tray::EXITED, 3);
+        assert_eq!(
+            vec!["game-exit", "grace-skip", "game-exit", "grace-skip"],
+            names(&rig.lines()),
+            "while one still runs, nothing waits"
+        );
+        e.posted(tray::EXITED, 2);
+        assert_eq!(vec!["game-exit", "grace-start"], names(&rig.lines()));
+    }
+
+    #[test]
+    fn hdr_that_was_on_before_the_game_stays_on_after_it() {
+        // One display, HDR turned on by the user.
+        let rig = setup(&[CS2], &[r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG|hdr on primary"]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let mut e = Engine::start(rig.app);
+        assert!(rig
+            .lines()
+            .contains(&r"hdr-on game=cs2 display=\\.\DISPLAY1 -> skipped (HDR already on: not ours to switch back)".to_string()));
+        assert_eq!(None, rig.state(), "not this app's");
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(vec!["game-exit"], names(&rig.lines()), "nothing of ours is on: no wait");
+        e.exit();
+        assert_eq!(vec![true], rig.hdr(), "the user's HDR is still on, also after Exit");
+        assert!(!rig.lines().iter().any(|line| line.starts_with("hdr-off")));
+
+        // Two displays: the user's HDR on the first, the game's window on the second.
+        let rig = setup(&[CS2], &[r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG|hdr on primary", DELL]);
+        run(&[(4120, "cs2.exe", 0.1, Some(D2))]);
+        let mut e = Engine::start(rig.app);
+        e.on_timer(SCAN);
+        assert!(
+            rig.lines().contains(
+                &r#"hdr-on game=cs2 display=\\.\DISPLAY2 why="the game's window is on this screen" inOurMode=no -> on"#.to_string()
+            ),
+            "HDR goes on where the game is"
+        );
+        assert_eq!(
+            (vec![true, true], Some("\\\\?\\DISPLAY#DEL#2\r\n".to_string())),
+            (rig.hdr(), rig.state())
+        );
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        assert_eq!(vec![true, false], rig.hdr(), "only the display this app switched goes back");
+        assert_eq!(
+            r#"hdr-off display=\\.\DISPLAY2 why="nothing needs HDR on it any more" by=event try=- -> off"#,
+            rig.lines().last().unwrap().as_str()
+        );
+    }
+
+    const D2: &str = r"\\.\DISPLAY2";
+
+    #[test]
+    fn hdr_follows_the_game_to_the_screen_its_window_is_on() {
+        let rig = setup(&[CS2], &[LG, DELL]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(vec![true, false], rig.hdr(), "no window yet: the main display");
+        rig.lines();
+        e.on_timer(SCAN);
+        assert!(rig.lines().is_empty(), "still no window: nothing changes");
+
+        run(&[(4120, "cs2.exe", 3.0, Some(D2))]);
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                r#"hdr-on game=cs2 display=\\.\DISPLAY2 why="the game's window is on this screen" inOurMode=no -> on"#,
+                r#"hdr-off display=\\.\DISPLAY1 why="no running game is on this screen" by=scan-retry try=- -> off"#,
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec![false, true], rig.hdr());
+        assert_eq!(Some("\\\\?\\DISPLAY#DEL#2\r\n".to_string()), rig.state());
+        assert_eq!(
+            Some(D2.to_string()),
+            rig.app.data.read_screens().get("cs2").cloned(),
+            "remembered for next time"
+        );
+        let shown = e.snapshot();
+        assert_eq!(Some("Dell U2723QE"), shown.live.screen.as_deref(), "the monitor in play");
+        assert_eq!(D2, shown.games[0].display, "and where its resolution will go");
+
+        // The next start goes straight to that screen.
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        rig.lines();
+        run(&[(4200, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(r"hdr-on game=cs2 display=\\.\DISPLAY2 inOurMode=no -> on", rig.lines()[2]);
+    }
+
+    #[test]
+    fn a_screen_windows_wont_switch_is_tried_three_times_and_said_once() {
+        let rig = setup(&[CS2], &[LG, &format!("{DELL} refuse")]);
+        run(&[(4120, "cs2.exe", 0.1, Some(D2))]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+            lines.extend(rig.lines().into_iter().filter(|line| !line.starts_with("scan-rate")));
+        }
+        let start = r#"hdr-on game=cs2 display=\\.\DISPLAY2 why="the game's window is on this screen""#;
+        let text = "Couldn't switch HDR on for Counter-Strike 2 on the screen it is on: Windows refused. It is tried again when the game is next started.";
+        assert_eq!(
+            vec![
+                format!("{start} try=1/3 -> FAILED (Windows refused): tried again in a second"),
+                r#"hdr-off display=\\.\DISPLAY1 why="no running game is on this screen" by=scan-retry try=- -> off"#.to_string(),
+                format!("{start} try=2/3 -> FAILED (Windows refused): tried again in a second"),
+                format!(
+                    "{start} try=3/3 -> FAILED (Windows refused 3 times): not tried again for this game on this screen until the game is next started"
+                ),
+                format!("hint text=\"{text}\""),
+            ],
+            lines,
+            "three tries, then it is said and left alone; the screen the game left goes back all the same, as in the C# app"
+        );
+        assert_eq!(vec![text.to_string()], said());
+        assert_eq!(vec![false, false], rig.hdr());
+        let shown = e.snapshot();
+        assert_eq!(
+            (Some(text), Some(text)),
+            (shown.notice.as_deref(), shown.games[0].problem.as_deref())
+        );
+    }
+
+    #[test]
+    fn hdr_windows_wont_switch_off_stays_ours_and_is_tried_again() {
+        let (rig, mut e) = playing();
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on refuse")).unwrap();
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        let off = r#"hdr-off display=\\.\DISPLAY1 why="nothing needs HDR on it any more""#;
+        assert_eq!(
+            format!("{off} by=event try=1/3 -> FAILED (Windows refused, HDR is still on): still this app's, tried again by the scan in a second"),
+            rig.lines().last().unwrap().as_str()
+        );
+        assert_eq!(
+            (1, true),
+            (e.owned.len(), rig.state().is_some()),
+            "still ours, and still written down"
+        );
+        for _ in 0..4 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+        }
+        let lines: Vec<String> = rig.lines().into_iter().filter(|line| line.starts_with("hdr-off")).collect();
+        assert_eq!(2, lines.len(), "the scan tries twice more, then stops");
+        assert!(
+            lines[1].starts_with(&format!("{off} by=scan-retry try=3/3 -> FAILED (Windows refused 3 times")),
+            "{}",
+            lines[1]
+        );
+
+        // Exit has a reason of its own: tried once more, and now Windows lets it.
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on")).unwrap();
+        e.exit();
+        assert_eq!((vec![false], None, 0), (rig.hdr(), rig.state(), e.owned.len()));
+    }
+
+    #[test]
+    fn hdr_left_on_by_a_killed_run_is_taken_back() {
+        // HDR is still on, and no game runs any more: ours again, and back to SDR after the usual wait.
+        let rig = setup(&[CS2], &[&format!("{LG} on"), &format!("{DELL} on")]);
+        fs::write(rig.dir.join("hdr.state"), "\\\\?\\DISPLAY#LG#1\r\n\\\\?\\DISPLAY#GONE#9\r\n").unwrap();
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(
+            vec![
+                r"recover-hdr listed=2 takenBack=1 hdr=\\.\DISPLAY1:on:ours,\\.\DISPLAY2:on -> HDR left on by a previous run is this app's again",
+                "grace-start seconds=3 for=SDR ours=- hdrOwned=1 running=0",
+            ],
+            rig.lines()[1..3]
+        );
+        assert_eq!(
+            Some("\\\\?\\DISPLAY#LG#1\r\n".to_string()),
+            rig.state(),
+            "only what was taken back stays listed"
+        );
+        e.on_timer(GRACE);
+        assert_eq!(vec![false, true], rig.hdr(), "the display that wasn't listed keeps its HDR");
+        assert_eq!(None, rig.state());
+
+        // The game is still running: taken back, and kept on for it.
+        let rig = setup(&[CS2], &[&format!("{LG} on")]);
+        fs::write(rig.dir.join("hdr.state"), "# by hand\n  \\\\.\\display1  \n").unwrap();
+        run(&[(4120, "cs2.exe", 600.0, None)]);
+        let mut e = Engine::start(rig.app);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                "start",
+                "recover-hdr",
+                "scan-detected",
+                "launch",
+                "hdr-on",
+                "tracked",
+                "grace-skip",
+                "grace-skip"
+            ],
+            names(&lines),
+            "found again by its GDI name, whatever its case"
+        );
+        assert!(lines[4].ends_with("skipped (HDR already on: not ours to switch back)"));
+        assert!(said().is_empty(), "nothing was switched late: nothing to say");
+        assert_eq!((None, 1), (timer(GRACE), e.owned.len()));
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        assert_eq!(vec![false], rig.hdr(), "and it goes back when the game closes");
+
+        // HDR is off there now (switched by hand), or the display is gone: nothing to take back.
+        let rig = setup(&[CS2], &[LG, &format!("{DELL} on")]);
+        fs::write(rig.dir.join("hdr.state"), "\\\\?\\DISPLAY#LG#1\r\n").unwrap();
+        let e = Engine::start(rig.app);
+        assert_eq!(
+            r"recover-hdr listed=1 takenBack=0 hdr=\\.\DISPLAY1:off,\\.\DISPLAY2:on -> nothing to take back (HDR is off there now, or the display is gone)",
+            rig.lines()[1]
+        );
+        assert_eq!((None, None, 0), (rig.state(), timer(GRACE), e.owned.len()), "the file goes");
+        assert_eq!(vec![false, true], rig.hdr());
+    }
+
+    #[test]
+    fn a_broken_state_file_never_stops_the_app() {
+        let broken: [&[u8]; 5] = [
+            b"",
+            b"\xff\xfe\x00|||\n\x01\x02\n",
+            b"\\\\?\\DISPLAY#LG",
+            b"\xef\xbb\xbf\\\\?\\DISPLAY#LG#1",
+            &[b'x'; 5000],
+        ];
+        for (n, bytes) in broken.into_iter().enumerate() {
+            let rig = setup(&[CS2], &[&format!("{LG} on")]);
+            fs::write(rig.dir.join("hdr.state"), bytes).unwrap();
+            run(&[]);
+            let e = Engine::start(rig.app);
+            let lines = rig.lines();
+            assert_eq!(vec!["start", "recover-hdr"], names(&lines)[..2], "file {n}");
+            // Cut short inside the id: no display has that id. Whole, behind a byte order mark: it is found.
+            assert_eq!(
+                usize::from(n == 3),
+                e.owned.len(),
+                "file {n}: only a display the file names is taken back"
+            );
+            assert_eq!(n == 3, rig.state().is_some(), "file {n}: a file that names nothing of ours goes");
+            assert_eq!(vec![true], rig.hdr(), "file {n}: nothing is switched at the start");
+        }
+
+        // Something that isn't a file in its place: left alone, and the app starts.
+        let rig = setup(&[CS2], &[&format!("{LG} on")]);
+        fs::create_dir(rig.dir.join("hdr.state")).unwrap();
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let e = Engine::start(rig.app);
+        assert_eq!(vec!["start", "scan-detected", "launch", "hdr-on", "tracked"], names(&rig.lines()));
+        assert_eq!(1, e.running.len());
+    }
+
+    #[test]
+    fn paused_puts_everything_back_and_switches_nothing_until_resumed() {
+        let rig = setup(&[CS2, "eldenring.exe"], &[LG]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        e.send(Command::SetPaused(true));
+        assert_eq!(
+            vec![
+                "pause ours=- hdrOwned=1 running=1 -> everything this app switched goes back now",
+                OFF_1
+            ],
+            rig.lines()
+        );
+        assert_eq!(
+            vec!["Paused: HDR and resolutions stay as they are until you resume (Ctrl+Alt+H).".to_string()],
+            said()
+        );
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "back at once, with no wait");
+        assert_eq!((false, "Paused – Ctrl+Alt+H resumes".to_string()), rig.tip());
+        let shown = e.snapshot().live;
+        assert!(shown.paused && !shown.hdr_on && !shown.hdr_ours && shown.game.as_deref() == Some("cs2"));
+        e.send(Command::SetPaused(true));
+        assert!(rig.lines().is_empty() && said().is_empty(), "paused twice is paused once");
+
+        // A game started while paused is followed, and not switched.
+        run(&[(4120, "cs2.exe", 60.0, None), (4300, "eldenring.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(vec!["scan-detected", "launch", "hdr-on", "tracked"], names(&lines));
+        assert_eq!("hdr-on game=eldenring -> skipped (paused)", lines[2]);
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert_eq!(
+            (vec![false], Some(1000)),
+            (rig.hdr(), timer(SCAN)),
+            "nothing switches; the scan stays slow"
+        );
+        assert!(rig.lines().is_empty());
+
+        // Ctrl+Alt+H: the same switch the tray's window flips.
+        e.set_paused(!e.paused);
+        assert_eq!(
+            vec![
+                "resume ours=- hdrOwned=0 running=2 -> switching again for the games that run",
+                r"hdr-on game=- display=\\.\DISPLAY1 inOurMode=no -> on",
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec!["Resumed.".to_string()], said());
+        assert_eq!((vec![true], true), (rig.hdr(), rig.state().is_some()));
+        assert!(e.snapshot().app.hotkey_registered, "the hotkey was free");
+    }
+
+    #[test]
+    fn paused_with_no_game_looks_once_a_second() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        e.set_paused(true);
+        e.on_timer(SCAN);
+        assert_eq!(Some(1000), timer(SCAN));
+        assert_eq!(
+            format!("scan-rate everyMs=1000 was=250 gamesOnLists=1 running=0 paused=yes -> {SLOW}"),
+            rig.lines().last().unwrap().as_str()
+        );
+    }
+
+    #[test]
+    fn a_taken_hotkey_is_noted_and_the_app_runs() {
+        HOTKEY_TAKEN.set(true);
+        let rig = setup(&[CS2], &[LG]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let e = Engine::start(rig.app);
+        let app = e.snapshot().app;
+        assert!(!app.hotkey_registered, "another program has Ctrl+Alt+H");
+        assert_eq!("Ctrl+Alt+H", app.hotkey_text);
+        assert_eq!(vec![true], rig.hdr(), "and the switch works all the same");
+    }
+
+    #[test]
+    fn a_saved_list_is_read_again_without_a_restart() {
+        let rig = setup(&[], &[LG]);
+        run(&[(77, "dsbench-game.exe", 30.0, None)]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(vec!["start"], names(&rig.lines()), "nothing on the list: nothing to look for");
+        assert_eq!(Some(1000), timer(SCAN));
+        e.on_timer(SCAN);
+
+        fs::write(rig.dir.join("games.txt"), "dsbench-game.exe\r\n").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.posted(tray::FILES_CHANGED, 0);
+        assert_eq!(Some(300), timer(RELOAD), "read once the saving has stopped for 300 ms");
+        assert!(rig.lines().is_empty());
+        e.on_timer(RELOAD);
+        assert_eq!(None, timer(RELOAD), "once");
+        let lines = rig.lines();
+        assert_eq!(
+            vec!["scan-detected", "launch", "hdr-on", "hint", "late", "tracked", "grace-skip"],
+            names(&lines)
+        );
+        assert!(
+            lines[0].starts_with("scan-detected pid=77 exe=dsbench-game ageMs=30000 ageFrom=start-time scanEveryMs=1000 hdrListed=yes"),
+            "{}",
+            lines[0]
+        );
+        let text = "HDR came on after dsbench-game.exe started. If HDR is greyed out in the game, restart it.";
+        assert_eq!(format!("hint text=\"{text}\""), lines[3]);
+        assert_eq!(
+            "late exe=dsbench-game ageMs=30000 hdrSwitched=yes modeSwitched=no -> the switch came after the game had started (more than 2000 ms, or for an unknown time): 'restart the game' is said once per game",
+            lines[4]
+        );
+        assert_eq!(vec![text.to_string()], said(), "HDR came on under a running game: say so");
+        assert_eq!(Some(text), e.snapshot().notice.as_deref());
+        assert_eq!(vec![true], rig.hdr());
+
+        // Taken off the list again while it runs: no longer followed, and SDR after the wait.
+        fs::write(rig.dir.join("games.txt"), "# nothing\r\n").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(RELOAD);
+        assert_eq!(vec!["game-exit", "grace-start"], names(&rig.lines()));
+        e.on_timer(GRACE);
+        assert_eq!(
+            (vec![false], None),
+            (rig.hdr(), e.snapshot().notice),
+            "and the hint goes with the last game"
+        );
+    }
+
+    #[test]
+    fn exit_mid_game_puts_hdr_back() {
+        let (rig, mut e) = playing();
+        e.exit();
+        assert_eq!(
+            vec![
+                "exit ours=- hdrOwned=1 running=1 -> putting back whatever is still switched",
+                "settle hdrBack=yes modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                OFF_1,
+            ],
+            rig.lines()
+        );
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()));
+        assert!(TIMERS.with_borrow(|timers| timers.is_empty()), "no timer is left ticking");
+        assert!(rig.app.owned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dying_thread_puts_hdr_back_without_the_engine() {
+        let (rig, e) = playing();
+        let app = rig.app;
+        std::thread::spawn(move || put_back(app)).join().unwrap(); // what last_chance does, on the thread that failed
+        assert_eq!(vec![OFF_1], rig.lines());
+        assert_eq!(
+            (vec![false], None),
+            (rig.hdr(), rig.state()),
+            "SDR again, and the next start has nothing to take back"
+        );
+        put_back(app);
+        assert!(rig.lines().is_empty(), "once is enough");
+        drop(e);
+
+        // Nothing of ours is on: nothing is touched.
+        let rig = setup(&[CS2], &[&format!("{LG} on")]);
+        put_back(rig.app);
+        assert_eq!((vec![true], true), (rig.hdr(), rig.lines().is_empty()));
+    }
+
+    #[test]
+    fn display_power_and_session_changes_are_written_down() {
+        let (rig, mut e) = playing();
+        let state =
+            r"display=\\.\DISPLAY1 ours=- inOurMode=no stretchLost=no profiledRunning=no running=1 paused=no hdr=\\.\DISPLAY1:on:ours";
+        e.posted(tray::DISPLAY_CHANGED, 32);
+        e.posted(tray::POWER, 4);
+        e.posted(tray::POWER, 7);
+        e.posted(tray::POWER, 10);
+        e.posted(tray::POWER, 18); // Windows' own "resumed", which .NET doesn't pass on
+        e.posted(tray::SESSION, 7);
+        e.posted(tray::SESSION, 8);
+        e.posted(tray::SESSION, 0);
+        e.posted(99, 0);
+        assert_eq!(
+            vec![
+                format!("display-changed {state} -> no mode of ours: nothing to do"),
+                format!("power event=Suspend {state} -> noted"),
+                format!("power event=Resume {state} -> noted (no mode of ours)"),
+                format!("power event=StatusChange {state} -> noted"),
+                format!("session event=SessionLock {state} -> noted"),
+                format!("session event=SessionUnlock {state} -> noted (no mode of ours)"),
+            ],
+            rig.lines()
+        );
+    }
+
+    // ---- what the flyout is given ----
+
+    /// The lists the C# render harness (TrayApp.RenderFlyout) makes up.
+    const HARNESS: [&str; 10] = [
+        "cs2.exe # Steam: Counter-Strike 2",
+        "cyberpunk2077.exe # Steam: Cyberpunk 2077",
+        "eldenring.exe # Steam: ELDEN RING",
+        "valorant.exe # Riot: VALORANT",
+        "r5apex.exe # EA: Apex Legends",
+        "bg3.exe # GOG: Baldur's Gate 3",
+        "forzahorizon5.exe # Xbox: Forza Horizon 5",
+        "helldivers2.exe # Steam: HELLDIVERS 2",
+        "-hades2.exe # Steam: Hades II",
+        "-stardewvalley.exe # added by hand",
+    ];
+
+    fn live(e: &Engine) -> Live {
+        e.snapshot().live
+    }
+
+    #[test]
+    fn the_snapshot_shows_the_harness_states() {
+        // idle
+        let rig = setup(&HARNESS, &[LG]);
+        run(&[(9, "discord.exe", 50.0, Some(D1))]);
+        let mut e = Engine::start(rig.app);
+        let idle = e.snapshot();
+        assert_eq!(
+            Live {
+                hdr_supported: true,
+                ..Default::default()
+            },
+            idle.live,
+            "idle: nothing runs, nothing is on"
+        );
+        assert_eq!(3, idle.settings.delay_secs);
+        let dir = rig.dir.join("");
+        assert_eq!(
+            AppInfo {
+                version: VERSION.to_string(),
+                hotkey_text: "Ctrl+Alt+H".to_string(),
+                hotkey_registered: true,
+                data_dir: dir.display().to_string(),
+                games_file: dir.join("games.txt").display().to_string(),
+                resolutions_file: dir.join("resolutions.txt").display().to_string(),
+                brightness_file: dir.join("brightness.txt").display().to_string(),
+                switch_log_file: dir.join("display.log").display().to_string(),
+            },
+            idle.app
+        );
+        assert_eq!(
+            vec![contract::Display {
+                gdi: D1.to_string(),
+                name: "LG 27GR95QE".to_string(),
+                primary: true,
+                ..Default::default()
+            }],
+            idle.displays
+        );
+        let row = |exe: &str| idle.games.iter().find(|g| g.exe == exe).unwrap().clone();
+        assert_eq!(10, idle.games.len(), "the library: the list and the never list");
+        assert_eq!(
+            contract::Game {
+                exe: "cs2".to_string(),
+                name: "Counter-Strike 2".to_string(),
+                label: "Steam: Counter-Strike 2".to_string(),
+                hdr: true,
+                display: D1.to_string(),
+                ..Default::default()
+            },
+            row("cs2")
+        );
+        assert_eq!(
+            ("Baldur's Gate 3", "GOG: Baldur's Gate 3"),
+            (row("bg3").name.as_str(), row("bg3").label.as_str())
+        );
+        assert_eq!(
+            ("Hades II", false),
+            (row("hades2").name.as_str(), row("hades2").hdr),
+            "never: on the list, HDR off"
+        );
+        assert_eq!(
+            ("stardewvalley.exe", "added by hand"),
+            (row("stardewvalley").name.as_str(), row("stardewvalley").label.as_str()),
+            "a game without a launcher's name goes by its exe"
+        );
+        assert_eq!((None, None, false), (idle.notice, idle.update, idle.scanning));
+
+        // running: cs2, HDR on for it on the LG
+        run(&[(1, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let running = e.snapshot();
+        assert_eq!(
+            Live {
+                hdr_supported: true,
+                hdr_on: true,
+                hdr_ours: true,
+                game: Some("cs2".to_string()),
+                screen: Some("LG 27GR95QE".to_string()),
+                ..Default::default()
+            },
+            running.live,
+            "running"
+        );
+        assert!(running.games.iter().all(|g| g.running == (g.exe == "cs2")), "only cs2 runs");
+
+        // paused: cs2 runs, nothing is switched
+        e.send(Command::SetPaused(true));
+        assert_eq!(
+            Live {
+                paused: true,
+                hdr_supported: true,
+                game: Some("cs2".to_string()),
+                ..Default::default()
+            },
+            live(&e),
+            "paused"
+        );
+        e.send(Command::SetPaused(false));
+        assert_eq!(running.live, live(&e), "resumed: as before");
+
+        // grace: no game, HDR still ours, two of the three seconds left
+        run(&[]);
+        e.posted(tray::EXITED, 1);
+        e.grace = Some(Instant::now() - std::time::Duration::from_millis(1000));
+        let grace = live(&e);
+        let left = grace.grace_left_ms.expect("counting down");
+        assert!((1900..=2000).contains(&left), "{left} ms left");
+        assert_eq!(
+            Live {
+                hdr_supported: true,
+                hdr_on: true,
+                hdr_ours: true,
+                screen: Some("LG 27GR95QE".to_string()),
+                grace_left_ms: Some(left),
+                ..Default::default()
+            },
+            grace,
+            "grace"
+        );
+        e.grace = Some(Instant::now() - std::time::Duration::from_secs(5));
+        assert_eq!(Some(0), live(&e).grace_left_ms, "a tick that is late never counts below nothing");
+    }
+
+    #[test]
+    fn a_snapshot_changes_nothing_and_works_without_displays() {
+        let (rig, mut e) = playing();
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on\r\n{DELL} on")).unwrap();
+        let files = |rig: &Rig| {
+            let mut names: Vec<String> = fs::read_dir(rig.dir.join(""))
+                .unwrap()
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            (names, rig.hdr(), rig.state(), TIMERS.with_borrow(Clone::clone), rig.tip())
+        };
+        let before = files(&rig);
+        let first = e.snapshot();
+        for _ in 0..3 {
+            assert_eq!(first, e.snapshot(), "asked again, the same answer");
+        }
+        assert_eq!(before, files(&rig), "no file, display, timer or tooltip changed");
+        assert!(rig.lines().is_empty() && said().is_empty(), "nothing logged, nothing said");
+        assert_eq!((1, 1), (e.owned.len(), e.running.len()));
+
+        // Every display unplugged, and then no word from Windows about displays at all.
+        for displays in [Some(""), None] {
+            match displays {
+                Some(text) => fs::write(rig.dir.join("displays.fake"), text).unwrap(),
+                None => fs::remove_file(rig.dir.join("displays.fake")).unwrap(),
+            }
+            let shown = e.snapshot();
+            assert!(shown.displays.is_empty() && !shown.live.hdr_supported && !shown.live.hdr_on);
+            assert_eq!(
+                (true, None),
+                (shown.live.hdr_ours, shown.live.screen),
+                "still to be put back, on a monitor without a name"
+            );
+            assert_eq!("", shown.games[0].display, "no main display to name");
+        }
+        e.on_timer(SCAN);
+        e.posted(tray::DISPLAY_CHANGED, 0);
+        assert!(
+            rig.lines().last().unwrap().contains(" hdr=none -> "),
+            "and the engine carries on without them"
+        );
+        e.exit();
+        assert_eq!(
+            r#"hdr-off display=\\.\DISPLAY1 why="nothing needs HDR on it any more" by=event try=0/3 -> refused, but the display is gone or its HDR is off already: nothing left to switch, let go of"#,
+            rig.lines().last().unwrap().as_str()
+        );
+        assert_eq!(None, rig.state(), "a display that is gone is let go of");
+    }
+
+    const D1: &str = r"\\.\DISPLAY1";
+
+    #[test]
+    fn a_command_is_done_before_send_returns() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[(4120, "cs2.exe", 0.1, None), (4500, "hades2.exe", 20.0, None)]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+
+        // On the list: saved, and a game that runs is found at once.
+        e.send(Command::SetGameHdr {
+            exe: "hades2".to_string(),
+            on: true,
+        });
+        let shown = e.snapshot();
+        let hades = shown.games.iter().find(|g| g.exe == "hades2").expect("in the library");
+        assert!(hades.hdr && hades.running && hades.label == "added by hand" && hades.name == "hades2.exe");
+        let file = crate::testkit::text_of(&rig.dir.join("games.txt"));
+        assert!(file.contains(&format!("{:<35} # added by hand\r\n", "hades2.exe")), "{file}");
+        assert_eq!(
+            vec!["scan-detected", "launch", "hdr-on", "tracked", "grace-skip"],
+            names(&rig.lines())
+        );
+
+        // Never: saved under "never", and no longer followed.
+        e.send(Command::SetGameHdr {
+            exe: "cs2".to_string(),
+            on: false,
+        });
+        let shown = e.snapshot();
+        let cs2 = shown.games.iter().find(|g| g.exe == "cs2").unwrap();
+        assert!(!cs2.hdr && !cs2.running && cs2.label == "Steam: Counter-Strike 2");
+        assert_eq!(Some("hades2"), shown.live.game.as_deref());
+        let file = crate::testkit::text_of(&rig.dir.join("games.txt"));
+        assert!(file.contains("# Never switch HDR for these:\r\n-cs2.exe "), "{file}");
+        assert_eq!(vec!["game-exit", "grace-skip"], names(&rig.lines()));
+        e.send(Command::SetGameHdr {
+            exe: "cs2".to_string(),
+            on: true,
+        });
+        assert!(!e.list.excluded.contains(&"cs2".to_string()) && e.running.len() == 2, "and back");
+        rig.lines();
+
+        // What later slices do is accepted, and does nothing yet.
+        let before = e.snapshot();
+        for command in [
+            Command::SetSdrWhileRecording(true),
+            Command::SetStartWithWindows(true),
+            Command::ScanForGames,
+            Command::InstallUpdate,
+            Command::SetBrightness {
+                exe: "cs2".to_string(),
+                level: Some(40),
+            },
+            Command::SetArea {
+                exe: "cs2".to_string(),
+                mode: None,
+            },
+            Command::SetStretch {
+                exe: "cs2".to_string(),
+                mode: None,
+            },
+            Command::Exit,
+        ] {
+            e.send(command);
+        }
+        assert_eq!(before, e.snapshot());
+        assert!(rig.lines().is_empty());
+    }
+
+    #[test]
+    fn the_flyouts_functions_reach_the_ui_threads_engine() {
+        let host = host();
+        assert_eq!(Snapshot::default(), (host.snapshot)(), "no engine yet: an empty answer, no panic");
+        (host.send)(Command::SetPaused(true));
+
+        let rig = setup(&[CS2], &[LG]);
+        run(&[
+            (4120, "cs2.exe", 0.1, Some(D1)),
+            (9, "Discord.exe", 5.0, Some(D1)),
+            (10, "svchost.exe", 5.0, None),
+        ]);
+        start(rig.app);
+        assert_eq!(Some("cs2"), (host.snapshot)().live.game.as_deref());
+        (host.send)(Command::SetPaused(true));
+        assert!((host.snapshot)().live.paused, "done when send returns");
+        assert_eq!(vec!["cs2", "discord"], (host.programs)(), "the programs with a window, by name");
+        assert_eq!(None, with(|_| with(|_| ())).unwrap(), "work inside work is turned away, not run");
+
+        // The end-to-end tests' way in.
+        test_command(rig.app, 1, 0);
+        test_command(rig.app, 2, 10);
+        let text = crate::testkit::text_of(&rig.dir.join("snapshot.txt"));
+        assert!(text.contains("paused: false,") && text.contains("delay_secs: 10,"), "{text}");
+        assert!(text.contains("programs: [\"cs2\", \"discord\"]"), "{text}");
+        with(Engine::exit);
+        assert_eq!(vec![false], rig.hdr());
+    }
+
+    #[test]
+    fn an_idle_app_does_nothing_between_looks() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[(1, "explorer.exe", 900.0, None), (2, "svchost.exe", 900.0, None)]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        let shown = SHOWN.with_borrow(Clone::clone);
+        e.sync_due = false;
+        for _ in 0..40 {
+            e.on_timer(SCAN);
+        }
+        assert!(rig.lines().is_empty(), "ten seconds of looks: not a line in display.log");
+        assert_eq!(
+            vec![(SCAN, 250)],
+            TIMERS.with_borrow(|timers| timers.clone().into_iter().collect::<Vec<_>>()),
+            "one timer"
+        );
+        assert_eq!(shown, SHOWN.with_borrow(Clone::clone));
+        assert!(!rig.dir.join("error.log").exists() && !rig.dir.join("hdr.state").exists());
+        assert!(!e.sync_due, "and the flyout isn't told of anything");
+    }
+}
