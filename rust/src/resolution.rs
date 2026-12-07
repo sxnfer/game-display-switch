@@ -4226,4 +4226,160 @@ mod tests {
             },
         );
     }
+
+    // ---- what the game's page shows of the switch (the UI's side of it) ----
+
+    #[test]
+    fn game_page_shows_the_games_problem() {
+        use crate::ui::games::{setup_hint, GameInfo};
+        let s = GameInfo {
+            exe: "valorant".to_string(),
+            name: "VALORANT".to_string(),
+            hdr: true,
+            area: Some(AREA_SIZE),
+            stretch: Some(STRETCH_SIZE),
+            ..GameInfo::default()
+        };
+        // The notice the switch itself gives when the stretch is missing.
+        let p = choose(AREA_SIZE, Some(STRETCH_SIZE), 240, false, 240, (&[240], &[60]), &s.name);
+        let problem = p.message.unwrap();
+        assert_eq!(
+            "1776 × 1332 at 240 Hz doesn't exist yet: playing at 2368 × 1332 without the stretch.",
+            problem
+        );
+        assert_eq!(
+            Some(&problem),
+            setup_hint(&s, None, true, false, 240, Some(&problem)).as_ref(),
+            "the game's own latest problem, though it doesn't name the game"
+        );
+        assert_eq!(
+            Some(&problem),
+            setup_hint(&s, Some("VALORANT started."), true, true, 240, Some(&problem)).as_ref(),
+            "before a general notice"
+        );
+        assert!(
+            setup_hint(&s, None, true, false, 240, None).is_some_and(|h| h.starts_with("Create 1776 × 1332")),
+            "none: what to create, as before"
+        );
+        assert_eq!(
+            None,
+            setup_hint(&s, None, true, true, 240, Some("")),
+            "none and nothing missing: no bar"
+        );
+        let failed = stretch_failed_text(STRETCH_SIZE, AREA_SIZE);
+        assert_eq!(
+            Some(&failed),
+            setup_hint(&s, None, true, true, 240, Some(&failed)).as_ref(),
+            "a stretch the driver didn't take, though both sizes exist"
+        );
+    }
+
+    // A size the display has at 239 Hz was missing from the list of a game switched at 240, while the switch itself
+    // would have taken it; and a stretch larger than its area could be offered. A size is listed once; it can be
+    // picked exactly when `near` (the switch's own test) finds it, at a rate the display really has, the exact one if
+    // there; the others come after, with no rate and every rate they exist at; nothing beyond the panel, or the area
+    // for a stretch, is listed; and the order the display reports its modes in makes no difference.
+    #[test]
+    fn prop_sw_size_list_agrees_with_the_switch() {
+        use crate::ui::sizes::{size_rows, SizeRow};
+        let shown = |rows: &[SizeRow]| -> String {
+            rows.iter()
+                .map(|r| {
+                    format!(
+                        "{}x{}@{}:{}",
+                        r.mode.width,
+                        r.mode.height,
+                        r.mode.hz,
+                        r.only.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        prop::for_all(
+            "a size is listed once, can be picked exactly when the switch would find it (the rate or one Hz off), and always fits inside the panel or the area",
+            0,
+            |g| {
+                let hz = g.pick(&[60, 144, 240, 239, 240, 0]);
+                // C#'s null entries are left out: a Rust list of modes has none.
+                let all = g.list(0, 40, |x| {
+                    let (w, h) = x.pick(&SIZE_POOL);
+                    let w = if x.one_in(30) { 0 } else { w };
+                    let rate = if x.one_in(20) {
+                        0
+                    } else if x.bool() {
+                        x.pick(&RATE_POOL)
+                    } else {
+                        hz + int(x, -2, 2)
+                    };
+                    m(w, h, rate)
+                });
+                let ((fw, fh), (aw, ah), stretch) = (g.pick(&SIZE_POOL), g.pick(&SIZE_POOL), g.bool());
+                let full = (!(stretch && g.bool())).then(|| m(fw, fh, hz));
+                (all, hz, full, stretch.then(|| m(aw, ah, 0)))
+            },
+            |(all, hz, full, area)| {
+                let (hz, rows) = (*hz, size_rows(all, *hz, *full, *area));
+                let limit = area.or(*full).unwrap();
+                // What should be there, worked out separately: each size inside the limit, with its rates.
+                let mut rates: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+                for x in all.iter().filter(|x| x.width > 0 && x.height > 0 && x.hz > 0) {
+                    if x.width > limit.width || x.height > limit.height || (x.width, x.height) == (limit.width, limit.height) {
+                        continue;
+                    }
+                    rates.entry((x.width, x.height)).or_default().push(x.hz);
+                }
+                let (mut seen, mut greyed) = (HashSet::new(), false);
+                for r in &rows {
+                    let key = (r.mode.width, r.mode.height);
+                    let name = format!("{}x{}", key.0, key.1);
+                    if !seen.insert(key) {
+                        return Some(format!("{name} is listed twice"));
+                    }
+                    let Some(has) = rates.get(&key) else {
+                        return Some(format!("{name} is listed, but doesn't fit inside {} or the display doesn't have it", mt(Some(limit))));
+                    };
+                    let switchable = hz > 0 && near(hz, has) > 0;
+                    let one_off = has.iter().any(|&x| (x - hz).abs() <= 1);
+                    if hz > 0 && switchable != one_off {
+                        return Some(format!("{name}: the switch's own test disagrees with one Hz off"));
+                    }
+                    if switchable != r.only.is_none() {
+                        return Some(if switchable {
+                            format!("{name} exists at the rate or one Hz off, but can't be picked")
+                        } else {
+                            format!("{name} doesn't exist at the rate, but can be picked")
+                        });
+                    }
+                    match &r.only {
+                        None if greyed => return Some(format!("{name} can be picked, but comes after a size that can't")),
+                        None if !has.contains(&r.mode.hz) => {
+                            return Some(format!("{name} is offered at {} Hz, which the display doesn't have it at", r.mode.hz))
+                        }
+                        None if has.contains(&hz) && r.mode.hz != hz => {
+                            return Some(format!("{name} exists at {hz} Hz, but is offered at {}", r.mode.hz))
+                        }
+                        None => {}
+                        Some(only) => {
+                            greyed = true;
+                            if r.mode.hz != 0 {
+                                return Some(format!("{name} can't be picked, but carries a rate"));
+                            }
+                            if let Some(rate) = has.iter().find(|x| !only.contains(&x.to_string())) {
+                                return Some(format!("{name} doesn't say it exists at {rate} Hz: {only}"));
+                            }
+                        }
+                    }
+                }
+                if let Some((w, h)) = rates.keys().find(|k| !seen.contains(*k)) {
+                    return Some(format!("{w}x{h} fits and the display has it, but it isn't listed"));
+                }
+                let reversed: Vec<Mode> = all.iter().rev().copied().collect();
+                let again = size_rows(&reversed, hz, *full, *area);
+                (shown(&again) != shown(&rows)).then(|| {
+                    format!("the same modes in another order give another list: {} / {}", shown(&rows), shown(&again))
+                })
+            },
+        );
+    }
 }
