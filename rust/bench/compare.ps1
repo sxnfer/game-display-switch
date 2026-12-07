@@ -142,7 +142,8 @@ try {
         Write-Host ""; Write-Host "== run $run of $Runs, the process-list look"
         Measure-Scan
     }
-    if ($SmallExe -and (Test-Path $SmallExe)) {
+    if ($SmallExe -and (Test-Path $SmallExe)) { try {
+# A failure here must not lose two hours of figures: it is reported and the results are still written.
         Write-Host ""; Write-Host "== the Rust build made for size"
         $small.Add("Size: $('{0:N0}' -f (Get-Item $SmallExe).Length) bytes (the normal Rust build: $('{0:N0}' -f (Get-Item $rustExe).Length); C#: $('{0:N0}' -f (Get-Item $csExe).Length)).")
         $ups = @(); for ($i = 0; $i -lt 5; $i++) { Stop-All; $side = New-Side 'Rust'; $side.Exe = $SmallExe; $p = Start-Side $side; $line = Wait-Line $side.Log ' start version=' 1 30 | Select-Object -First 1; if ($line) { $ups += ((Time-Of $line) - $p.StartTime).TotalMilliseconds }; Stop-All }
@@ -151,7 +152,7 @@ try {
         try { $p = Start-Process $SmallExe -ArgumentList '--bench-scan', $out -PassThru; [void]$p.WaitForExit(300000) } finally { if ($null -ne $old) { $env:HDRSWITCH_DATA = $old } else { Remove-Item Env:HDRSWITCH_DATA -ErrorAction SilentlyContinue } }
         if (Test-Path $out) { $small.Add("One look at the process list: $((Get-Content $out -Raw).Trim()) µs.") }
         $small | ForEach-Object { Write-Host "  $_" }
-    }
+    } catch { $small.Add("(not measured: $_)"); Write-Host "  the size build could not be measured: $_" } }
 } finally {
     Stop-All
     Remove-Item $csData -Recurse -Force -ErrorAction SilentlyContinue
