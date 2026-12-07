@@ -5,7 +5,9 @@
 //! In a test run (HDRSWITCH_DATA set) a file `displays.fake` in the data folder stands in for the real displays, so
 //! the whole switch can be watched on a PC without an HDR screen; elsewhere than Windows it is the only displays
 //! there are. A line of it: `\\.\DISPLAY1|\\?\DISPLAY#FAKE#1|Fake HDR|hdr on primary` (GDI name, device path, the
-//! monitor's name, then any of: hdr = can do HDR, on, primary, refuse = Windows refuses to switch it).
+//! monitor's name, then any of: hdr = can do HDR, on, primary, refuse = Windows refuses to switch it), and
+//! optionally a fifth field: the display's modes, for the competitive resolution (described in resolution.rs). A
+//! display without one has no modes in a test run: a test run never sets a real display's mode.
 
 use std::collections::HashMap;
 
@@ -208,8 +210,34 @@ pub fn set(data: &Data, display: &Display, on: bool) -> bool {
         Some(f) => f.display.on = on,
         None => return false,
     }
+    write_fakes(data, &fakes)
+}
+
+fn write_fakes(data: &Data, fakes: &[Fake]) -> bool {
     let lines: Vec<String> = fakes.iter().map(Fake::line).collect();
     std::fs::write(data.dir.join(FAKE_FILE), lines.join("\r\n")).is_ok()
+}
+
+/// A made-up display's modes field ("" if it has none, or there is no such display), if made-up displays stand in for
+/// the real ones.
+pub fn fake_modes(data: &Data, gdi: &str) -> Option<String> {
+    let fakes = fake(data)?;
+    Some(
+        fakes
+            .into_iter()
+            .find(|f| f.display.gdi == gdi)
+            .map(|f| f.modes)
+            .unwrap_or_default(),
+    )
+}
+
+/// Writes a made-up display's modes field back.
+pub fn write_fake_modes(data: &Data, gdi: &str, modes: &str) {
+    let Some(mut fakes) = fake(data) else { return };
+    if let Some(f) = fakes.iter_mut().find(|f| f.display.gdi == gdi) {
+        f.modes = modes.to_string();
+        write_fakes(data, &fakes);
+    }
 }
 
 /// The main display's GDI name (.NET's Screen.PrimaryScreen.DeviceName).
@@ -238,6 +266,7 @@ struct Fake {
     name: String,
     primary: bool,
     refuse: bool,
+    modes: String,
 }
 
 impl Fake {
@@ -249,7 +278,12 @@ impl Fake {
             (self.refuse, "refuse"),
         ];
         let flags: Vec<&str> = flags.iter().filter(|(set, _)| *set).map(|(_, word)| *word).collect();
-        format!("{}|{}|{}|{}", self.display.gdi, self.display.path, self.name, flags.join(" "))
+        let line = format!("{}|{}|{}|{}", self.display.gdi, self.display.path, self.name, flags.join(" "));
+        if self.modes.is_empty() {
+            line
+        } else {
+            format!("{line}|{}", self.modes)
+        }
     }
 }
 
@@ -263,7 +297,11 @@ fn fake(data: &Data) -> Option<Vec<Fake>> {
     };
     let fake = |line: &String| {
         let fields: Vec<&str> = line.split('|').collect();
-        let [gdi, path, name, flags] = fields[..] else { return None };
+        let (gdi, path, name, flags, modes) = match fields[..] {
+            [gdi, path, name, flags] => (gdi, path, name, flags, ""),
+            [gdi, path, name, flags, modes] => (gdi, path, name, flags, modes),
+            _ => return None,
+        };
         let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
         Some(Fake {
             display: Display {
@@ -277,6 +315,7 @@ fn fake(data: &Data) -> Option<Vec<Fake>> {
             name: name.to_string(),
             primary: has("primary"),
             refuse: has("refuse"),
+            modes: modes.trim().to_string(),
         })
     };
     let mut fakes: Vec<Fake> = lines.iter().filter_map(fake).collect();
@@ -508,7 +547,7 @@ mod win {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::prop::{self, Gen};
     use crate::testkit::TempDir;
@@ -618,7 +657,7 @@ mod tests {
     const JUNK: &str = "||-+0123456789  x#\r\n\t\u{1}:\\.?";
 
     /// What names a display in a state file: its device path, its GDI name, or an older version's key.
-    fn display_id(g: &mut Gen) -> String {
+    pub(crate) fn display_id(g: &mut Gen) -> String {
         match g.int(0, 3) {
             0 => format!(r"\\.\DISPLAY{}", g.int(1, 9)),
             1 => {
@@ -646,7 +685,7 @@ mod tests {
 
     /// A state file that something went wrong with: cut short, a character lost or added, or nothing like one.
     /// Everything in it is ASCII, so a place in it is the same in bytes as in .NET's characters.
-    fn damaged(g: &mut Gen, good: &str) -> String {
+    pub(crate) fn damaged(g: &mut Gen, good: &str) -> String {
         if g.one_in(6) {
             return g.text(JUNK, 0, 30);
         }
