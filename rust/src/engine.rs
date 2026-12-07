@@ -3,7 +3,9 @@
 //! and nothing switches while the app is paused. A Steam game gets its HDR earlier still, the moment Play is pressed
 //! (steam.rs says when that is), and keeps it for up to a minute while its process is yet to appear. With "SDR
 //! while recording" on, a recording app that runs (recording.rs) holds HDR off: HDR this app turned on goes back at
-//! once, nothing switches it on meanwhile, and a game that still runs gets it back when the recorder closes.
+//! once, nothing switches it on meanwhile, and a game that still runs gets it back when the recorder closes. A game
+//! with a competitive resolution (resolutions.txt) gets its display mode the same way, kept while it runs and put
+//! back after the wait (engine/modes.rs, with the rules in resolution.rs).
 //!
 //! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
 //! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
@@ -11,17 +13,20 @@
 //! and `programs` (contract.rs), and `put_back` for a process that is ending on an error.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::PoisonError;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::contract::{self, AppInfo, Command, Host, Live, Settings, Snapshot};
+use crate::contract::{self, AppInfo, Command, Host, Live, Mode, Settings, Snapshot};
 use crate::discover::{self, Found, Roots};
 use crate::games::{self, ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
+use crate::resolution::{Held, How, Take};
 use crate::switchlog::{kv, then};
-use crate::{recording, scan, steam, tray, App, VERSION};
+use crate::{recording, resolution, scan, steam, tray, App, VERSION};
+
+mod modes;
 
 // The timers, which tick at the tray icon's window.
 /// The look at the process list: four times a second while no game runs, else once.
@@ -39,9 +44,13 @@ const STEAM_START_MS: i64 = 90_000;
 /// Newly installed games are looked for this long after a start (on a first run: at once).
 pub const LATER: usize = 5;
 const LATER_MS: u32 = 30_000;
+/// The display changed under a mode of ours, or something else asks to look at it again in a moment (`check_soon`).
+pub const MODE_CHECK: usize = 6;
+/// A stretch that didn't show right after it was set: looked at once more.
+pub const STRETCH_VERIFY: usize = 7;
+const STRETCH_VERIFY_MS: u32 = 500;
 
 const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
-const NOTHING: Option<&str> = None;
 const NO_LONGER_NEEDED: &str = "nothing needs HDR on it any more";
 
 /// The wait before SDR comes back, as it is used: whatever the registry holds, the timer can run it.
@@ -88,13 +97,11 @@ impl Notices {
     }
 
     /// A new switch for the game begins: what was wrong last time is only kept if it comes up again.
-    #[allow(dead_code)] // until a game's resolution is switched
     pub fn clear(&mut self, game: &str) {
         self.latest.remove(&ignore_case(game));
     }
 
     /// The game's profile changed: as if nothing had been said.
-    #[allow(dead_code)] // until a game's resolution is switched
     pub fn forget(&mut self, game: &str) {
         self.launch(game);
         self.clear(game);
@@ -160,6 +167,46 @@ pub struct Engine {
     recorders: HashMap<String, String>,
     /// The recording app that runs, while "SDR while recording" is on: it holds HDR off.
     recorder: Option<String>,
+
+    // ---- the competitive resolution (engine/modes.rs) ----
+    /// Game → its competitive resolution (hz 0: the desktop's current rate), from resolutions.txt.
+    profiles: BTreeMap<String, Mode>,
+    /// Game → its own resolution, stretched over its competitive one.
+    stretches: BTreeMap<String, Mode>,
+    /// The notes from resolutions.txt, used if games.txt has none.
+    profile_labels: HashMap<String, String>,
+    /// The competitive mode this app set, while it is set.
+    res: Option<Held>,
+    /// A mode of ours that couldn't be put back (Windows refused): still ours if a game wants it again.
+    leftover: Option<Held>,
+    /// A scaling setting still to put back (left by a killed run, or deferred), and the display it belongs to (its
+    /// id, or a GDI name from an older resolution.state).
+    stray_scaling: i32,
+    stray_display: Option<String>,
+    /// How the last take of NVIDIA's No scaling went.
+    last_take: Take,
+    /// Games already told "restart if it doesn't fit".
+    res_hinted: HashSet<String>,
+    /// Game → how often its mode followed it to another screen since it started.
+    moves: Tries,
+    /// Game → the display its resolution was last tried on.
+    mode_tried: HashMap<String, String>,
+    /// Running game with a resolution → the screen its window is on, this look (None: no window yet).
+    window_of: Vec<(String, Option<String>)>,
+    /// The game whose window is on another screen than its mode, and that screen, for `follow_scans` looks in a row.
+    follow: Option<(String, String)>,
+    follow_scans: i32,
+    /// What the pending MODE_CHECK was started for, and since when (a stream of changes can't put it off for ever).
+    check_how: How,
+    check_since: i64,
+    mode_check: bool,
+    stretch_verify: bool,
+    /// When Windows last reported a display change, and when the last decision about our mode was made.
+    last_change: i64,
+    last_check: i64,
+    /// What ChangeDisplaySettingsEx answered last, and how the last stretch went: for the log only.
+    last_cds: i32,
+    last_stretch: Option<String>,
 }
 
 thread_local! {
@@ -286,9 +333,10 @@ fn save_owned(app: &App, owned: &[Display]) {
     }
 }
 
-/// Every display the app switched to HDR goes back to SDR, without the engine: the process is ending on an error,
-/// or the engine is in the middle of something. From any thread.
+/// Everything the app switched goes back, without the engine: the process is ending on an error, or the engine is in
+/// the middle of something. The mode first (switching HDR off resets it anyway), then HDR. From any thread.
 pub fn put_back(app: &App) {
+    modes::put_back(app);
     let mut owned = app.owned.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if owned.is_empty() {
         return;
@@ -329,21 +377,47 @@ impl Engine {
             sdr_while_recording: app.data.read_int("SdrWhileRecording").is_some_and(|on| on != 0), // off until changed
             recorders: recording::parse(&[]),
             recorder: None,
+            profiles: BTreeMap::new(),
+            stretches: BTreeMap::new(),
+            profile_labels: HashMap::new(),
+            res: None,
+            leftover: None,
+            stray_scaling: -1,
+            stray_display: None,
+            last_take: Take::None,
+            res_hinted: HashSet::new(),
+            moves: Tries::new(resolution::MOVES),
+            mode_tried: HashMap::new(),
+            window_of: Vec::new(),
+            follow: None,
+            follow_scans: 0,
+            check_how: How::DisplayChange,
+            check_since: -1,
+            mode_check: false,
+            stretch_verify: false,
+            last_change: -1,
+            last_check: -1,
+            last_cds: 0,
+            last_stretch: None,
         };
         let first_run = !app.data.dir.join("games.txt").exists();
         engine.load_list();
+        engine.load_profiles();
         engine.load_recorders();
-        // A reader of the log takes this line as "the app is up". The pairs about resolutions come with them.
+        // A reader of the log takes this line as "the app is up".
+        let target = hdr::primary_gdi(&app.data);
         app.log.write(
             "start",
             &[
                 kv("version", VERSION),
                 kv("games", engine.listed.len()),
-                kv("target", &hdr::primary_gdi(&app.data)),
+                kv("profiles", engine.profiles.len()),
+                kv("target", &target),
                 kv(
                     "why",
                     "primary(a game's resolution goes on the screen the game was on last time, else here)",
                 ),
+                engine.modes_of(&target),
                 kv("hdr", &engine.hdr_text()),
             ],
         );
@@ -355,8 +429,18 @@ impl Engine {
         #[cfg(windows)]
         steam::watch(app);
         engine.hotkey = tray::register_hotkey();
-        engine.recover_hdr(); // a previous run was killed while a game had its HDR
+        engine.recover_resolution(); // a previous run was killed while a game had its resolution
+        engine.recover_hdr(); // … or its HDR
         engine.rescan(); // games that were already running
+        if !engine.profiled_running() {
+            let outcome = "no profiled game is running: putting back what a previous run left";
+            engine.log(
+                "startup-revert",
+                &[kv("ours", &engine.ours()), kv("strayScaling", engine.stray_scaling), then(outcome)],
+            );
+            engine.revert_resolution();
+            engine.restore_stray_scaling();
+        }
         engine.start_grace(); // HDR taken back from that run, with no game left that wants it: SDR after the usual wait
         engine.set_scan_rate();
         tray::set_timer(SCAN, engine.scan_ms);
@@ -401,10 +485,14 @@ impl Engine {
             RELOAD => {
                 tray::kill_timer(RELOAD);
                 self.load_list();
+                self.load_profiles();
                 self.load_recorders();
                 self.forget_removed();
                 self.rescan();
+                self.reapply_profiles();
             }
+            MODE_CHECK => self.mode_check_due(), // also Resume, unlock, after HDR, a retry: see check_soon
+            STRETCH_VERIFY => self.verify_stretch(),
             LATER => {
                 tray::kill_timer(LATER);
                 self.scan_in_background(false);
@@ -421,8 +509,8 @@ impl Engine {
             tray::STEAM_STARTED => self.steam_started(value as i32),
             tray::SCANNED => self.scanned(),
             tray::DISPLAY_CHANGED => {
-                self.log("display-changed", &[self.state(), then("no mode of ours: nothing to do")]);
-                self.update_tray(); // HDR may have been switched by hand
+                self.last_change = self.now_ms();
+                self.on_display_changed(true);
             }
             // Why: the events .NET's SystemEvents.PowerModeChanged tells the C# app of, under its names for them.
             tray::POWER => {
@@ -432,8 +520,7 @@ impl Engine {
                     9..=11 => "StatusChange",
                     _ => return,
                 };
-                let outcome = if event == "Resume" { "noted (no mode of ours)" } else { "noted" };
-                self.log("power", &[kv("event", event), self.state(), then(outcome)]);
+                self.on_power(event);
             }
             // Why: Windows' WTS_ numbers 1 to 9, under .NET's SessionSwitchReason names.
             tray::SESSION => {
@@ -451,9 +538,7 @@ impl Engine {
                 let Some(event) = usize::try_from(value - 1).ok().and_then(|at| EVENTS.get(at)) else {
                     return;
                 };
-                let back = matches!(value, 1 | 8); // the display is in use again
-                let outcome = if back { "noted (no mode of ours)" } else { "noted" };
-                self.log("session", &[kv("event", *event), self.state(), then(outcome)]);
+                self.on_session(event, matches!(value, 1 | 8)); // 1, 8: the display is in use again
             }
             _ => {}
         }
@@ -468,10 +553,11 @@ impl Engine {
             Command::Exit => {} // never comes here: see the free `send`
             Command::ScanForGames => self.scan_in_background(true),
             Command::SetSdrWhileRecording(on) => self.set_sdr_while_recording(on),
-            Command::SetArea { .. } | Command::SetStretch { .. } => {} // slice 6, resolutions
-            Command::SetBrightness { .. } => {}                        // slice 7, brightness
-            Command::SetStartWithWindows(_) => {}                      // the join slice, with the Settings tab
-            Command::InstallUpdate => {}                               // the updater's
+            Command::SetArea { exe, mode } => self.set_profile(&exe, mode),
+            Command::SetStretch { exe, mode } => self.set_stretch(&exe, mode),
+            Command::SetBrightness { .. } => {}   // slice 7, brightness
+            Command::SetStartWithWindows(_) => {} // the join slice, with the Settings tab
+            Command::InstallUpdate => {}          // the updater's
         }
     }
 
@@ -495,7 +581,7 @@ impl Engine {
         let real = scan::age_seconds(pid);
         let absent = self.absent_at.get(&pid).copied().unwrap_or(-1);
         let age = scan::age_ms(real, self.now_ms(), absent);
-        let listed = self.listed.contains(name);
+        let (listed, profiled) = (self.listed.contains(name), self.profiles.contains_key(name));
         self.log(
             "scan-detected",
             &[
@@ -505,7 +591,7 @@ impl Engine {
                 kv("ageFrom", scan::age_source(real, absent)),
                 kv("scanEveryMs", self.scan_ms),
                 kv("hdrListed", listed),
-                kv("profiled", false),
+                kv("profiled", profiled),
                 kv("exitWatched", watched),
                 kv("running", self.running.len()),
                 kv("steamPending", self.steam.is_some()),
@@ -516,6 +602,8 @@ impl Engine {
         self.stop_grace();
         self.end_steam_window(name);
         let late = scan::late(age, self.note_launch(name, false)); // not late if Steam's Play switched before the game started
+                                                                   // HDR first, the mode after it: switching HDR makes Windows reapply the saved display mode, which would throw
+                                                                   // away a competitive mode set just before. A mode change leaves HDR alone.
         let hdr = listed && self.switch_on(Some(name));
         if hdr && late && self.hinted.insert(name.to_string()) {
             let game = self.display_name(name);
@@ -523,7 +611,12 @@ impl Engine {
                 "HDR came on after {game} started. If HDR is greyed out in the game, restart it."
             ));
         }
-        if hdr && late {
+        let mode = profiled && self.apply_resolution(name);
+        if mode && late && self.res_hinted.insert(name.to_string()) {
+            let hint = self.res_hint(name);
+            self.hint(&hint);
+        }
+        if (hdr || mode) && late {
             let outcome = format!(
                 "the switch came after the game had started (more than {} ms, or for an unknown time): 'restart the game' is said once per game",
                 scan::LATE_MS
@@ -534,10 +627,13 @@ impl Engine {
                     kv("exe", name),
                     kv("ageMs", &scan::age_text(age)),
                     kv("hdrSwitched", hdr),
-                    kv("modeSwitched", false),
+                    kv("modeSwitched", mode),
                     then(&outcome),
                 ],
             );
+        }
+        if hdr && self.res.is_some() {
+            self.check_soon(How::HdrVerify, 1500); // some drivers reset the mode a moment after an HDR switch
         }
         self.log(
             "tracked",
@@ -545,12 +641,12 @@ impl Engine {
                 kv("pid", pid),
                 kv("exe", name),
                 kv("hdrSwitched", hdr),
-                kv("modeSwitched", false),
-                kv("ours", NOTHING),
+                kv("modeSwitched", mode),
+                kv("ours", &self.ours()),
                 kv("hdr", &self.hdr_text()),
             ],
         );
-        self.start_grace(); // says why what is switched stays, when a second game starts
+        self.start_grace(); // e.g. HDR was about to go off when a game that only has a resolution started
         self.update_tray();
     }
 
@@ -565,7 +661,8 @@ impl Engine {
         let fresh = scan::new_launch(steam_started_it, others);
         if fresh {
             self.notices.launch(name);
-            self.tries.clear_prefix(&format!("on|{name}|")); // HDR on its screen gets its tries again
+            self.tries.clear_prefix(&format!("on|{name}|")); // HDR on its screen and following it there get their tries again
+            self.moves.clear(name);
         }
         self.log(
             "launch",
@@ -597,12 +694,13 @@ impl Engine {
             return;
         };
         // Why ==: the C# app compares the labels as they are, case and all.
-        let Some(name) = self.list.games.iter().find(|game| self.label_of(game) == label).cloned() else {
+        let mut both = self.list.games.iter().chain(self.profiles.keys());
+        let Some(name) = both.find(|game| self.label_of(game) == label).cloned() else {
             let outcome = "no match (no game on the lists has this label: it is caught by the process scan, if it is listed)";
             self.log("steam-running", &[kv("appId", app_id), kv("label", &label), then(outcome)]);
             return;
         };
-        let listed = self.listed.contains(&name);
+        let (listed, profiled) = (self.listed.contains(&name), self.profiles.contains_key(&name));
         self.log(
             "steam-running",
             &[
@@ -610,21 +708,25 @@ impl Engine {
                 kv("label", &label),
                 kv("exe", &name),
                 kv("hdrListed", listed),
-                kv("profiled", false),
+                kv("profiled", profiled),
                 then("switching before the game starts"),
             ],
         );
         self.stop_grace();
         self.note_launch(&name, true);
-        let hdr = listed && self.switch_on(Some(&name));
+        let hdr = listed && self.switch_on(Some(&name)); // HDR first: see track
+        let mode = profiled && self.apply_resolution(&name);
+        if hdr && self.res.is_some() {
+            self.check_soon(How::HdrVerify, 1500);
+        }
         tray::set_timer(STEAM, STEAM_WAIT_MS); // from the start; back to normal if the game doesn't show up within a minute
         self.log(
             "steam-prelaunch",
             &[
                 kv("exe", &name),
                 kv("hdrSwitched", hdr),
-                kv("modeSwitched", false),
-                kv("ours", NOTHING),
+                kv("modeSwitched", mode),
+                kv("ours", &self.ours()),
                 then("waiting up to 60 s for the game's process"),
             ],
         );
@@ -657,17 +759,18 @@ impl Engine {
     /// isn't about to start one.
     fn start_grace(&mut self) {
         let hdr_running = self.hdr_running();
-        let needs_settling = self.steam.is_none() && !self.owned.is_empty() && !hdr_running;
+        let needs_settling =
+            self.steam.is_none() && ((!self.owned.is_empty() && !hdr_running) || (self.res.is_some() && !self.profiled_running()));
         if !needs_settling || self.grace.is_some() {
-            if !self.owned.is_empty() {
+            if !self.owned.is_empty() || self.res.is_some() {
                 // Something is switched, and stays: say why.
                 self.log(
                     "grace-skip",
                     &[
-                        kv("ours", NOTHING),
+                        kv("ours", &self.ours()),
                         kv("hdrOwned", self.owned.len()),
                         kv("hdrRunning", hdr_running),
-                        kv("profiledRunning", false),
+                        kv("profiledRunning", self.profiled_running()),
                         then(if needs_settling {
                             "already counting down"
                         } else if self.steam.is_some() {
@@ -682,12 +785,20 @@ impl Engine {
         }
         tray::set_timer(GRACE, self.delay as u32 * 1000);
         self.grace = Some(Instant::now());
+        let what = if !self.owned.is_empty() && !hdr_running {
+            "SDR".to_string()
+        } else {
+            self.res
+                .as_ref()
+                .and_then(|r| r.back)
+                .map_or("Resolution".to_string(), resolution::text)
+        };
         self.log(
             "grace-start",
             &[
                 kv("seconds", self.delay),
-                kv("for", "SDR"),
-                kv("ours", NOTHING),
+                kv("for", &what),
+                kv("ours", &self.ours()),
                 kv("hdrOwned", self.owned.len()),
                 kv("running", self.running.len()),
             ],
@@ -711,8 +822,8 @@ impl Engine {
                 kv("exe", &gone.name),
                 kv("running", self.running.len()),
                 kv("hdrRunning", self.hdr_running()),
-                kv("profiledRunning", false),
-                kv("ours", NOTHING),
+                kv("profiledRunning", self.profiled_running()),
+                kv("ours", &self.ours()),
             ],
         );
         if let Some(watch) = gone.watch {
@@ -722,24 +833,33 @@ impl Engine {
         self.update_tray();
     }
 
-    /// After the grace period: whatever no running game needs any more goes back.
+    /// After the grace period: whatever no running game needs any more goes back, the saved mode and SDR.
     fn settle(&mut self) {
-        let hdr_running = self.hdr_running();
+        let (hdr_running, profiled) = (self.hdr_running(), self.profiled_running());
         let hdr_back = !hdr_running && !self.owned.is_empty();
         self.log(
             "settle",
             &[
                 kv("hdrBack", hdr_back),
-                kv("modeBack", false),
-                kv("ours", NOTHING),
+                kv("modeBack", self.res.is_some() && !profiled),
+                kv("ours", &self.ours()),
                 kv("running", self.running.len()),
                 kv("hdrRunning", hdr_running),
-                kv("profiledRunning", false),
-                kv("strayScaling", -1),
+                kv("profiledRunning", profiled),
+                kv("strayScaling", self.stray_scaling),
             ],
         );
+        if !profiled {
+            // the mode first: switching HDR off resets the mode anyway
+            self.revert_resolution();
+            self.restore_stray_scaling();
+        }
         if hdr_back {
+            let ours = self.in_our_mode();
             self.all_to_sdr(false);
+            if ours {
+                self.keep_mode(); // a game with only a resolution may still be running
+            }
         }
         if self.running.is_empty() {
             self.notice = None;
@@ -757,12 +877,14 @@ impl Engine {
             self.last_chores = now;
             self.follow_game_screens();
             self.retry_sdr();
+            self.scan_mode();
         }
         self.set_scan_rate();
     }
 
     fn set_scan_rate(&mut self) {
-        let ms = scan::scan_interval(self.listed.len() as i32, self.running.len() as i32, self.paused);
+        let lists = self.listed.len() + self.profiles.len();
+        let ms = scan::scan_interval(lists as i32, self.running.len() as i32, self.paused);
         if ms == self.scan_ms {
             return;
         }
@@ -771,7 +893,7 @@ impl Engine {
             &[
                 kv("everyMs", ms),
                 kv("was", self.scan_ms),
-                kv("gamesOnLists", self.listed.len()),
+                kv("gamesOnLists", lists),
                 kv("running", self.running.len()),
                 kv("paused", self.paused),
                 then(if ms == scan::FAST_SCAN_MS {
@@ -791,7 +913,7 @@ impl Engine {
     // The C# app guards this against a look further up the stack; `with` already keeps a second piece of work out.
     fn rescan(&mut self) {
         let unwaitable = self.running.iter().any(|r| r.watch.is_none());
-        if self.listed.is_empty() && !unwaitable && !self.sdr_while_recording {
+        if self.listed.is_empty() && self.profiles.is_empty() && !unwaitable && !self.sdr_while_recording {
             self.absent_at.clear(); // not looking: whatever is found when it starts again was there for an unknown time
             self.last_scan_at = -1;
             return;
@@ -803,7 +925,7 @@ impl Engine {
         self.set_recorder(recorder.filter(|_| self.sdr_while_recording)); // first, so a game found in this look sees it
         for (pid, name) in &list {
             self.absent_at.entry(*pid).or_insert(last); // new since the last look (-1: this is the first)
-            if self.listed.contains(&**name) && !self.running.iter().any(|r| r.pid == *pid) {
+            if self.followed(name) && !self.running.iter().any(|r| r.pid == *pid) {
                 self.track(*pid, name);
             }
         }
@@ -823,14 +945,9 @@ impl Engine {
         self.procs.list = list;
     }
 
-    /// Stops following running games that were taken off the list.
+    /// Stops following running games that were taken off both lists.
     fn forget_removed(&mut self) {
-        let removed: Vec<u32> = self
-            .running
-            .iter()
-            .filter(|r| !self.listed.contains(&r.name))
-            .map(|r| r.pid)
-            .collect();
+        let removed: Vec<u32> = self.running.iter().filter(|r| !self.followed(&r.name)).map(|r| r.pid).collect();
         for pid in removed {
             self.exited(pid);
         }
@@ -877,18 +994,22 @@ impl Engine {
                 return false;
             }
         };
+        let ours = self.in_our_mode();
         let switched = hdr::set(&self.app.data, &display, true);
         self.log(
             "hdr-on",
             &[
                 kv("game", game),
                 kv("display", &display.gdi),
-                kv("inOurMode", false),
+                kv("inOurMode", ours),
                 then(if switched { "on" } else { "failed (Windows refused)" }),
             ],
         );
         if switched {
             self.own(display);
+            if ours {
+                self.keep_mode(); // e.g. an HDR game started while another game has its competitive resolution
+            }
         }
         switched
     }
@@ -972,11 +1093,16 @@ impl Engine {
         if wanted {
             return;
         }
+        let ours = self.in_our_mode();
         let before = self.owned.len();
         self.all_to_sdr(true);
-        if self.owned.len() != before {
-            self.update_tray();
+        if self.owned.len() == before {
+            return;
         }
+        if ours {
+            self.keep_mode();
+        }
+        self.update_tray();
     }
 
     // ---- the game's own screen ----
@@ -987,6 +1113,8 @@ impl Engine {
     // screen this app switched that no running game is on goes back to SDR.
 
     fn follow_game_screens(&mut self) {
+        self.window_of.clear();
+        // Where every followed game's window is: remembered for its next start, for HDR and for its resolution alike.
         // The HDR games, and the screen each one's window is on (None: no window yet).
         let (mut hdr_games, mut on) = (Vec::new(), Vec::new());
         for at in 0..self.running.len() {
@@ -994,6 +1122,13 @@ impl Engine {
             let screen = scan::window_screen(pid);
             if let Some(screen) = &screen {
                 self.remember_screen(&name, screen); // for its next start
+            }
+            if self.profiles.contains_key(&name) {
+                match self.window_of.iter_mut().find(|(game, _)| *game == name) {
+                    Some((_, seen @ None)) => *seen = screen.clone(),
+                    Some(_) => {}
+                    None => self.window_of.push((name.clone(), screen.clone())),
+                }
             }
             if self.listed.contains(&name) {
                 hdr_games.push(name);
@@ -1003,12 +1138,17 @@ impl Engine {
         if !self.paused && self.recorder.is_none() && !hdr_games.is_empty() {
             self.follow_hdr_screens(&hdr_games, &on);
         }
+        self.follow_mode_screen(); // with nothing to follow, it forgets a move it was waiting on
     }
 
     fn follow_hdr_screens(&mut self, hdr_games: &[String], screens: &[Option<String>]) {
         const WHY: &str = "the game's window is on this screen";
         let data = &self.app.data;
         let (on, off) = hdr::plan_screens(screens, &hdr::all(data), &self.owned);
+        if on.is_empty() && off.is_empty() {
+            return;
+        }
+        let ours = self.in_our_mode();
         let mut changed = false;
         for display in on {
             // Windows may refuse: tried a few times for this game on this screen, then said once and left alone
@@ -1022,7 +1162,7 @@ impl Engine {
             let start = [kv("game", game), kv("display", &display.gdi), kv("why", WHY)];
             if hdr::set(data, &display, true) {
                 self.tries.clear(&key);
-                self.log("hdr-on", &[start.join(" "), kv("inOurMode", false), then("on")]);
+                self.log("hdr-on", &[start.join(" "), kv("inOurMode", ours), then("on")]);
                 self.own(display);
                 changed = true;
                 continue;
@@ -1055,9 +1195,13 @@ impl Engine {
                 changed = true;
             }
         }
-        if changed {
-            self.update_tray();
+        if !changed {
+            return;
         }
+        if ours {
+            self.keep_mode();
+        }
+        self.update_tray();
     }
 
     fn remember_screen(&mut self, game: &str, screen: &str) {
@@ -1103,7 +1247,7 @@ impl Engine {
         self.log(
             if on { "pause" } else { "resume" },
             &[
-                kv("ours", NOTHING),
+                kv("ours", &self.ours()),
                 kv("hdrOwned", self.owned.len()),
                 kv("running", self.running.len()),
                 then(if on {
@@ -1116,6 +1260,8 @@ impl Engine {
         if on {
             self.stop_grace();
             self.stop_steam();
+            self.revert_resolution();
+            self.restore_stray_scaling();
             self.all_to_sdr(false);
             tray::notify(&format!(
                 "Paused: HDR and resolutions stay as they are until you resume ({HOTKEY_TEXT})."
@@ -1124,6 +1270,7 @@ impl Engine {
             if self.hdr_running() {
                 self.switch_on(None);
             }
+            self.reapply_profiles();
             tray::notify("Resumed.");
         }
         self.update_tray();
@@ -1150,10 +1297,14 @@ impl Engine {
             &[kv("exe", exe), kv("hdrOwned", owned), kv("hdrRunning", hdr_running), then(outcome)],
         );
         match exe {
-            // With the resolutions and brightness: the SDR brightness goes back first, and a competitive mode of
-            // this app's is kept, as at a settle.
+            // With brightness: the SDR brightness goes back first. A competitive mode of this app's is kept, as at a
+            // settle.
             Some(exe) if owned > 0 => {
+                let ours = self.in_our_mode();
                 self.all_to_sdr(false);
+                if ours {
+                    self.keep_mode();
+                }
                 tray::notify(&format!("HDR is off while {} runs.", recording::shown_name(&self.recorders, exe)));
             }
             None if hdr_running => {
@@ -1296,14 +1447,18 @@ impl Engine {
         discover::trim();
     }
 
-    /// The note the list has for a game ("Steam: Cyberpunk 2077"), or its name.
+    /// The note a list has for a game ("Steam: Cyberpunk 2077"): games.txt's, else resolutions.txt's, else its name.
     fn label_of<'a>(&'a self, name: &'a str) -> &'a str {
         let label = self.list.labels.get(name).filter(|label| !label.is_empty());
+        let label = label.or_else(|| self.profile_labels.get(name).filter(|label| !label.is_empty()));
         label.map_or(name, String::as_str)
     }
 
     /// "Dying Light: The Beast" (the launcher's name without "Steam: "), or "game.exe".
     fn display_name(&self, name: &str) -> String {
+        if name.is_empty() {
+            return "a game".to_string(); // a mode taken over after a restart, before its game is found
+        }
         let label = self.label_of(name);
         if label == name || label == "added by hand" {
             return format!("{name}.exe");
@@ -1317,7 +1472,8 @@ impl Engine {
 
     // ---- the tray ----
 
-    /// "HDR on – Dying Light: The Beast", "Waiting for a game", …: the tray icon's tooltip.
+    /// "HDR on – Dying Light: The Beast", "Waiting for a game", …: the tray icon's tooltip, with a second line such as
+    /// "2368 × 1332 – Counter-Strike 2" while a competitive resolution is set.
     fn status_text(&self, displays: &[Display]) -> String {
         if self.paused {
             return format!("Paused – {HOTKEY_TEXT} resumes");
@@ -1329,16 +1485,22 @@ impl Engine {
                 hdr_games.push(name);
             }
         }
-        if !displays.iter().any(|d| d.supported) {
+        let any_on = displays.iter().any(|d| d.on);
+        let hdr = if !displays.iter().any(|d| d.supported) {
             "No HDR display".to_string()
-        } else if let Some(recorder) = self.recorder.as_deref().filter(|_| !displays.iter().any(|d| d.on)) {
+        } else if let Some(recorder) = self.recorder.as_deref().filter(|_| !any_on) {
             format!("SDR – {} running", recording::shown_name(&self.recorders, recorder))
         } else if !hdr_games.is_empty() {
             format!("HDR on – {}", hdr_games.join(", "))
-        } else if displays.iter().any(|d| d.on) {
+        } else if any_on {
             "HDR is on".to_string()
         } else {
             "Waiting for a game".to_string()
+        };
+        match self.mode_status() {
+            None => hdr,
+            Some(mode) if !hdr_games.is_empty() || self.recorder.is_some() || any_on => format!("{hdr}\n{mode}"),
+            Some(mode) => mode, // "Waiting for a game" adds nothing here
         }
     }
 
@@ -1372,22 +1534,6 @@ impl Engine {
         all.iter().map(one).collect::<Vec<_>>().join(",")
     }
 
-    /// The state the display-change, power and session lines carry. The pairs about the display's mode come with
-    /// the resolutions.
-    fn state(&self) -> String {
-        [
-            kv("display", &hdr::primary_gdi(&self.app.data)),
-            kv("ours", NOTHING),
-            kv("inOurMode", false),
-            kv("stretchLost", false),
-            kv("profiledRunning", false),
-            kv("running", self.running.len()),
-            kv("paused", self.paused),
-            kv("hdr", &self.hdr_text()),
-        ]
-        .join(" ")
-    }
-
     // ---- the ways out ----
 
     /// Exit: SDR again, whatever is still running.
@@ -1397,16 +1543,16 @@ impl Engine {
         self.log(
             "exit",
             &[
-                kv("ours", NOTHING),
+                kv("ours", &self.ours()),
                 kv("hdrOwned", self.owned.len()),
                 kv("running", self.running.len()),
                 then("putting back whatever is still switched"),
             ],
         );
-        for timer in [SCAN, GRACE, RELOAD, STEAM, LATER] {
+        for timer in [SCAN, GRACE, RELOAD, STEAM, LATER, MODE_CHECK, STRETCH_VERIFY] {
             tray::kill_timer(timer);
         }
-        (self.grace, self.steam) = (None, None);
+        (self.grace, self.steam, self.mode_check, self.stretch_verify) = (None, None, false, false);
         for game in self.running.drain(..) {
             if let Some(watch) = game.watch {
                 watch.stop();
@@ -1426,24 +1572,29 @@ impl Engine {
         let file = |name: &str| data.dir.join(name).display().to_string();
         let name_of = |d: &Display| hdr::names(data, d).0;
 
-        // The game Live is about: one with HDR first, else the first.
+        // The game Live is about: one with HDR first, else one with a resolution, else the first.
         let mut running = self.running.iter().map(|r| &r.name);
-        let game = running.clone().find(|name| self.listed.contains(*name)).or_else(|| running.next());
+        let game = (running.clone().find(|name| self.listed.contains(*name)))
+            .or_else(|| running.clone().find(|name| self.profiles.contains_key(*name)))
+            .or_else(|| running.next());
         let left = |since: Instant| (i64::from(self.delay) * 1000 - since.elapsed().as_millis() as i64).max(0) as i32;
 
         let listed = self.list.games.iter().map(|exe| (exe, true));
-        let games = listed
-            .chain(self.list.excluded.iter().map(|exe| (exe, false)))
-            .map(|(exe, hdr)| contract::Game {
-                exe: exe.clone(),
-                name: self.display_name(exe),
-                label: self.list.labels.get(exe).cloned().unwrap_or_default(),
-                hdr,
-                running: self.running.iter().any(|r| r.name == *exe),
-                problem: self.notices.latest(exe).map(str::to_string),
-                display: target_display(self.screens.get(exe).map(String::as_str), &primary, &connected).0,
-                ..Default::default()
-            });
+        let excluded = self.list.excluded.iter().map(|exe| (exe, false));
+        let on_lists = |exe: &String| self.list.games.contains(exe) || self.list.excluded.contains(exe);
+        let profiled = self.profiles.keys().filter(|exe| !on_lists(exe)).map(|exe| (exe, false));
+        let games = listed.chain(excluded).chain(profiled).map(|(exe, hdr)| contract::Game {
+            exe: exe.clone(),
+            name: self.display_name(exe),
+            label: self.list.labels.get(exe).cloned().unwrap_or_default(),
+            hdr,
+            running: self.running.iter().any(|r| r.name == *exe),
+            area: self.profiles.get(exe).copied(),
+            stretch: self.stretch_of(exe),
+            problem: self.notices.latest(exe).map(str::to_string),
+            display: target_display(self.screens.get(exe).map(String::as_str), &primary, &connected).0,
+            ..Default::default()
+        });
 
         Snapshot {
             app: AppInfo {
@@ -1467,19 +1618,32 @@ impl Engine {
                 hdr_on: displays.iter().any(|d| d.on),
                 hdr_ours: !self.owned.is_empty(),
                 game: game.cloned(),
-                screen: self.owned.first().and_then(name_of),
+                // The monitor in play: the one with HDR on for the game, else the one with its resolution.
+                screen: self
+                    .owned
+                    .first()
+                    .cloned()
+                    .or_else(|| self.res_display())
+                    .as_ref()
+                    .and_then(name_of),
                 grace_left_ms: self.grace.map(left),
+                active: self.active(),
+                scaling_stray: self.scaling_stray(),
                 recorder: self.recorder.as_deref().map(|exe| recording::shown_name(&self.recorders, exe)),
                 ..Default::default()
             },
             games: games.collect(),
             displays: displays
                 .iter()
-                .map(|d| contract::Display {
-                    gdi: d.gdi.clone(),
-                    name: name_of(d).unwrap_or_default(),
-                    primary: d.gdi == primary,
-                    ..Default::default()
+                .map(|d| {
+                    let mut shown = contract::Display {
+                        gdi: d.gdi.clone(),
+                        name: name_of(d).unwrap_or_default(),
+                        primary: d.gdi == primary,
+                        ..Default::default()
+                    };
+                    self.display_modes(&mut shown);
+                    shown
                 })
                 .collect(),
             notice: self.notice.clone(),
@@ -1729,6 +1893,11 @@ mod runs {
     const SLOW: &str = "once a second (a game runs, the app is paused, or the lists are empty)";
     const FAST: &str = "no game runs: looking for one four times a second";
     const OFF_1: &str = r#"hdr-off display=\\.\DISPLAY1 why="nothing needs HDR on it any more" by=event try=- -> off"#;
+    /// What a settle, a pause or a dying thread writes about the mode when this app set none.
+    const NO_MODE: &str = "revert -> nothing to put back (no mode of ours)";
+    /// What a start writes after the first look when no game with a resolution runs.
+    const STARTUP_REVERT: &str =
+        "startup-revert ours=- strayScaling=-1 -> no profiled game is running: putting back what a previous run left";
 
     /// A data folder with its lists and displays, and what the engine wrote to display.log since it was last asked.
     struct Rig {
@@ -1747,6 +1916,7 @@ mod runs {
             guard: Guard::new(dir.join("error.log")),
             log: SwitchLog::new(dir.join("display.log")),
             owned: Mutex::default(),
+            mode: Mutex::default(),
         }));
         let read = Cell::new(0);
         Rig { dir, app, read }
@@ -1816,8 +1986,10 @@ mod runs {
         assert_eq!(
             vec![
                 format!(
-                    r#"start version={VERSION} games=1 target=\\.\DISPLAY1 why="primary(a game's resolution goes on the screen the game was on last time, else here)" hdr=\\.\DISPLAY1:off"#
+                    r#"start version={VERSION} games=1 profiles=0 target=\\.\DISPLAY1 why="primary(a game's resolution goes on the screen the game was on last time, else here)" current=- saved=- hdr=\\.\DISPLAY1:off"#
                 ),
+                STARTUP_REVERT.to_string(),
+                NO_MODE.to_string(),
                 format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
             ],
             rig.lines(),
@@ -1862,7 +2034,7 @@ mod runs {
         let mut e = Engine::start(rig.app);
         let lines = rig.lines();
         assert_eq!(
-            vec!["start", "scan-detected", "launch", "hdr-on", "tracked"],
+            vec!["start", "scan-detected", "launch", "hdr-on", "tracked", "startup-revert", "revert"],
             names(&lines),
             "found by the first look; the scan stays at once a second"
         );
@@ -1927,6 +2099,7 @@ mod runs {
             vec![
                 "grace-fire afterSeconds=3",
                 "settle hdrBack=yes modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                NO_MODE,
                 OFF_1,
             ],
             rig.lines()
@@ -2212,9 +2385,11 @@ mod runs {
         assert_eq!(
             vec![
                 r"recover-hdr listed=2 takenBack=1 hdr=\\.\DISPLAY1:on:ours,\\.\DISPLAY2:on -> HDR left on by a previous run is this app's again",
+                STARTUP_REVERT,
+                NO_MODE,
                 "grace-start seconds=3 for=SDR ours=- hdrOwned=1 running=0",
             ],
-            rig.lines()[1..3]
+            rig.lines()[1..5]
         );
         assert_eq!(
             Some("\\\\?\\DISPLAY#LG#1\r\n".to_string()),
@@ -2240,6 +2415,8 @@ mod runs {
                 "hdr-on",
                 "tracked",
                 "grace-skip",
+                "startup-revert",
+                "revert",
                 "grace-skip"
             ],
             names(&lines),
@@ -2296,7 +2473,10 @@ mod runs {
         fs::create_dir(rig.dir.join("hdr.state")).unwrap();
         run(&[(4120, "cs2.exe", 0.1, None)]);
         let e = Engine::start(rig.app);
-        assert_eq!(vec!["start", "scan-detected", "launch", "hdr-on", "tracked"], names(&rig.lines()));
+        assert_eq!(
+            vec!["start", "scan-detected", "launch", "hdr-on", "tracked", "startup-revert", "revert"],
+            names(&rig.lines())
+        );
         assert_eq!(1, e.running.len());
     }
 
@@ -2310,6 +2490,7 @@ mod runs {
         assert_eq!(
             vec![
                 "pause ours=- hdrOwned=1 running=1 -> everything this app switched goes back now",
+                NO_MODE,
                 OFF_1
             ],
             rig.lines()
@@ -2385,7 +2566,11 @@ mod runs {
         let rig = setup(&[], &[LG]);
         run(&[(77, "dsbench-game.exe", 30.0, None)]);
         let mut e = Engine::start(rig.app);
-        assert_eq!(vec!["start"], names(&rig.lines()), "nothing on the list: nothing to look for");
+        assert_eq!(
+            vec!["start", "startup-revert", "revert"],
+            names(&rig.lines()),
+            "nothing on the list: nothing to look for"
+        );
         assert_eq!(Some(1000), timer(SCAN));
         e.on_timer(SCAN);
 
@@ -2437,6 +2622,7 @@ mod runs {
             vec![
                 "exit ours=- hdrOwned=1 running=1 -> putting back whatever is still switched",
                 "settle hdrBack=yes modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                NO_MODE,
                 OFF_1,
             ],
             rig.lines()
@@ -2451,27 +2637,26 @@ mod runs {
         let (rig, e) = playing();
         let app = rig.app;
         std::thread::spawn(move || put_back(app)).join().unwrap(); // what last_chance does, on the thread that failed
-        assert_eq!(vec![OFF_1], rig.lines());
+        assert_eq!(vec![NO_MODE, OFF_1], rig.lines(), "the mode first: none of ours here");
         assert_eq!(
             (vec![false], None),
             (rig.hdr(), rig.state()),
             "SDR again, and the next start has nothing to take back"
         );
         put_back(app);
-        assert!(rig.lines().is_empty(), "once is enough");
+        assert_eq!(vec![NO_MODE], rig.lines(), "once is enough: nothing is switched again");
         drop(e);
 
         // Nothing of ours is on: nothing is touched.
         let rig = setup(&[CS2], &[&format!("{LG} on")]);
         put_back(rig.app);
-        assert_eq!((vec![true], true), (rig.hdr(), rig.lines().is_empty()));
+        assert_eq!((vec![true], vec![NO_MODE.to_string()]), (rig.hdr(), rig.lines()));
     }
 
     #[test]
     fn display_power_and_session_changes_are_written_down() {
         let (rig, mut e) = playing();
-        let state =
-            r"display=\\.\DISPLAY1 ours=- inOurMode=no stretchLost=no profiledRunning=no running=1 paused=no hdr=\\.\DISPLAY1:on:ours";
+        let state = r"display=\\.\DISPLAY1 current=- saved=- picture=- ours=- inOurMode=no stretchLost=no profiledRunning=no running=1 paused=no hdr=\\.\DISPLAY1:on:ours";
         e.posted(tray::DISPLAY_CHANGED, 32);
         e.posted(tray::POWER, 4);
         e.posted(tray::POWER, 7);
@@ -3193,6 +3378,7 @@ mod runs {
             vec![
                 "steam-timeout steamGame=cs2 running=0 -> the game Steam was starting didn't appear within 60 s of Play: settling",
                 SETTLE_BACK,
+                NO_MODE,
                 OFF_1,
             ],
             rig.lines(),
@@ -3293,7 +3479,7 @@ mod runs {
 
         // Steam's game never shows up: what was switched for it goes back.
         e.on_timer(STEAM);
-        assert_eq!(vec!["steam-timeout", "settle", "hdr-off"], names(&rig.lines()));
+        assert_eq!(vec!["steam-timeout", "settle", "revert", "hdr-off"], names(&rig.lines()));
         assert_eq!(vec![false], rig.hdr());
 
         // The minute ends while the other game still runs: HDR stays for that one.
@@ -3306,6 +3492,7 @@ mod runs {
             vec![
                 "steam-timeout steamGame=cs2 running=1 -> the game Steam was starting didn't appear within 60 s of Play: settling",
                 "settle hdrBack=no modeBack=no ours=- running=1 hdrRunning=yes profiledRunning=no strayScaling=-1",
+                NO_MODE,
             ],
             rig.lines()
         );
@@ -3440,6 +3627,7 @@ mod runs {
         assert_eq!(
             vec![
                 "pause ours=- hdrOwned=1 running=0 -> everything this app switched goes back now",
+                NO_MODE,
                 OFF_1
             ],
             rig.lines()
@@ -3481,7 +3669,7 @@ mod runs {
         );
         e.on_timer(STEAM);
         assert_eq!(
-            vec!["steam-timeout", "settle", "hdr-off"],
+            vec!["steam-timeout", "settle", "revert", "hdr-off"],
             names(&rig.lines()),
             "and it is tried again when that is over"
         );
@@ -3497,6 +3685,7 @@ mod runs {
             vec![
                 "exit ours=- hdrOwned=1 running=0 -> putting back whatever is still switched",
                 SETTLE_BACK,
+                NO_MODE,
                 OFF_1,
             ],
             rig.lines()
@@ -3515,7 +3704,7 @@ mod runs {
         rig.lines();
         let app = rig.app;
         std::thread::spawn(move || put_back(app)).join().unwrap(); // what last_chance does
-        assert_eq!(vec![OFF_1], rig.lines());
+        assert_eq!(vec![NO_MODE, OFF_1], rig.lines());
         assert_eq!(
             (vec![false], None),
             (rig.hdr(), rig.state()),
@@ -3549,6 +3738,8 @@ mod runs {
         assert_eq!(
             vec![
                 OBS_HOLDS.to_string(),
+                STARTUP_REVERT.to_string(),
+                NO_MODE.to_string(),
                 format!("scan-rate everyMs=250 was=1000 gamesOnLists=1 running=0 paused=no -> {FAST}"),
             ],
             rig.lines()[1..],
@@ -3687,6 +3878,7 @@ mod runs {
             vec![
                 "grace-fire afterSeconds=3",
                 "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                NO_MODE,
             ],
             rig.lines()
         );
@@ -3740,7 +3932,7 @@ mod runs {
         run(&[OBS]);
         let mut e = Engine::start(rig.app);
         assert_eq!(
-            vec!["start", "recorder"],
+            vec!["start", "recorder", "startup-revert", "revert"],
             names(&rig.lines()),
             "no game on the list, and still the recorder is seen"
         );
@@ -3898,7 +4090,10 @@ mod runs {
         rig.lines();
         e.set_paused(true);
         assert_eq!(
-            vec!["pause ours=- hdrOwned=0 running=1 -> everything this app switched goes back now"],
+            vec![
+                "pause ours=- hdrOwned=0 running=1 -> everything this app switched goes back now",
+                NO_MODE
+            ],
             rig.lines()
         );
         said();
@@ -3969,6 +4164,7 @@ mod runs {
                 "steam-timeout steamGame=cs2 running=0 -> the game Steam was starting didn't appear within 60 s of Play: settling"
                     .to_string(),
                 "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1".to_string(),
+                NO_MODE.to_string(),
             ],
             rig.lines()
         );
@@ -4027,12 +4223,13 @@ mod runs {
             vec![
                 "exit ours=- hdrOwned=0 running=1 -> putting back whatever is still switched",
                 "settle hdrBack=no modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1",
+                NO_MODE,
             ],
             rig.lines()
         );
         assert_eq!(vec![false], rig.hdr());
         put_back(rig.app);
-        assert!(rig.lines().is_empty(), "a dying thread finds nothing to put back either");
+        assert_eq!(vec![NO_MODE], rig.lines(), "a dying thread finds nothing to put back either");
 
         // HDR Windows refused to switch off when the recorder started: still ours, and Exit tries again.
         for dying in [false, true] {
@@ -4051,5 +4248,770 @@ mod runs {
             assert_eq!(OFF_1, rig.lines().last().unwrap().as_str(), "dying: {dying}");
             assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "dying: {dying}");
         }
+    }
+
+    // ---- the competitive resolution (engine/modes.rs) ----
+
+    /// A 2560×1440@240 panel offering three smaller modes at 240 and 144 Hz (displays.fake's fifth field).
+    const LG_MODES: &str = r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG 27GR95QE|hdr primary|modes=2560x1440@240,2560x1440@144,2368x1332@240,2368x1332@144,1920x1080@240,1920x1080@144,1776x1332@240,1776x1332@144 panel=2560x1440 inches=27";
+    const DELL_MODES: &str =
+        r"\\.\DISPLAY2|\\?\DISPLAY#DEL#2|Dell U2723QE|hdr|modes=2560x1440@144,2368x1332@144,2368x1332@240 panel=2560x1440";
+    const SCREEN_1: &str = r"\\.\DISPLAY1";
+    const SCREEN_2: &str = r"\\.\DISPLAY2";
+    const AREA: &str = "cs2.exe 2368x1332@240\r\n";
+    const STRETCHED: &str = "cs2.exe 2368x1332@240 stretch 1776x1332\r\n";
+    const OURS: &str = "2368x1332@240(game=cs2,scalingBack=-1)";
+    const STRETCH_OURS: &str = "1776x1332@240/area=2368x1332(game=cs2,scalingBack=-1)";
+    /// What resolution.state holds for the 1:1 mode on the LG: the mode, no scaling, no area, the display, the mode to go back to.
+    const STATE_1: &str = r"\\.\DISPLAY1|2368|1332|240|-1|0|0|\\?\DISPLAY#LG#1|2560|1440|240";
+    /// Without an NVIDIA driver (D-034): what the C# app writes about the scaling setting.
+    const TAKE_1: &str = r"scaling-take display=\\.\DISPLAY1 nvidia=unreadable(-1) -> not taken (the setting couldn't be read: no NVIDIA driver, another GPU's display, or the driver answered with an error) – a game in exclusive fullscreen is scaled as the driver is set";
+    const RESTORE_1: &str = r"scaling-restore display=\\.\DISPLAY1 -> nothing to put back (this app didn't change it)";
+    const APPLY_1: &str = r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=2368x1332@240 area=- profileHz=240 current=2560x1440@240 saved=2560x1440@240 plan="as-wanted (2368x1332 at 240 Hz)" back=2560x1440@240 scalingBack=-1 how=cds=ok(0) -> applied (1:1, centred)"#;
+    const CENTRED_1: &str = r"picture game=cs2 display=\\.\DISPLAY1 before=2560x1440>2560x1440/identity(1) after=2368x1332>2560x1440/centred(2) now=2368x1332@240 nvidia=unreadable(-1) -> centred 1:1, the panel keeps its signal";
+    const REVERT_1: &str = r"revert display=\\.\DISPLAY1 ours=2368x1332@240(game=cs2,scalingBack=-1) current=2368x1332@240 saved=2560x1440@240 cds=ok(0) now=2560x1440@240 -> put back to the saved mode";
+    const NATIVE: Mode = Mode {
+        width: 2560,
+        height: 1440,
+        hz: 240,
+    };
+    const COMP: Mode = Mode {
+        width: 2368,
+        height: 1332,
+        hz: 240,
+    };
+
+    /// An engine with resolutions.txt as given, cs2 on the lists, and these programs running at the start.
+    fn profiled(profiles: &str, displays: &[&str], programs: &[(u32, &'static str, f64, Option<&'static str>)]) -> (Rig, Engine) {
+        let rig = setup(&[CS2], displays);
+        fs::write(rig.dir.join("resolutions.txt"), profiles).unwrap();
+        run(programs);
+        let engine = Engine::start(rig.app);
+        (rig, engine)
+    }
+
+    /// cs2 running since the start, in its competitive mode 1:1 on the LG.
+    fn in_mode() -> (Rig, Engine) {
+        let (rig, e) = profiled(AREA, &[LG_MODES], &[(4120, "cs2.exe", 0.1, None)]);
+        assert_eq!(Some(COMP), desktop(&rig, SCREEN_1));
+        rig.lines();
+        said();
+        (rig, e)
+    }
+
+    fn res_state(rig: &Rig) -> Option<String> {
+        fs::read_to_string(rig.dir.join("resolution.state")).ok()
+    }
+
+    fn desktop(rig: &Rig, gdi: &str) -> Option<Mode> {
+        resolution::current(&rig.app.data, gdi)
+    }
+
+    /// What a script does to play Windows, a game or the user changing the mode: edits the made-up display.
+    fn edit_fake(rig: &Rig, from: &str, to: &str) {
+        let path = rig.dir.join("displays.fake");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{from} in {text}");
+        fs::write(&path, text.replace(from, to)).unwrap();
+    }
+
+    /// Windows says the display changed, and the check a second later runs.
+    fn display_changed(e: &mut Engine) {
+        e.posted(tray::DISPLAY_CHANGED, 32);
+        assert_eq!(Some(1000), timer(MODE_CHECK), "decided once the burst is over");
+        e.on_timer(MODE_CHECK);
+    }
+
+    fn game_closes(e: &mut Engine, pid: isize) {
+        run(&[]);
+        e.posted(tray::EXITED, pid);
+        e.on_timer(GRACE);
+    }
+
+    #[test]
+    fn a_game_with_an_area_gets_it_centred_and_back_after_the_wait() {
+        let (rig, mut e) = profiled(AREA, &[LG_MODES], &[(1, "explorer.exe", 900.0, None)]);
+        assert_eq!(
+            vec![
+                format!(
+                    r#"start version={VERSION} games=1 profiles=1 target=\\.\DISPLAY1 why="primary(a game's resolution goes on the screen the game was on last time, else here)" current=2560x1440@240 saved=2560x1440@240 hdr=\\.\DISPLAY1:off"#
+                ),
+                STARTUP_REVERT.to_string(),
+                NO_MODE.to_string(),
+                format!("scan-rate everyMs=250 was=1000 gamesOnLists=2 running=0 paused=no -> {FAST}"),
+            ],
+            rig.lines()
+        );
+
+        run(&[(1, "explorer.exe", 900.0, None), (4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "scan-detected pid=4120 exe=cs2 ageMs=100 ageFrom=start-time scanEveryMs=250 hdrListed=yes profiled=yes exitWatched=yes running=1 steamPending=no graceRunning=no".to_string(),
+                format!("launch game=cs2 from=process steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                ON_1.to_string(),
+                TAKE_1.to_string(),
+                APPLY_1.to_string(),
+                CENTRED_1.to_string(),
+                format!(r"tracked pid=4120 exe=cs2 hdrSwitched=yes modeSwitched=yes ours={OURS} hdr=\\.\DISPLAY1:on:ours"),
+                format!("grace-skip ours={OURS} hdrOwned=1 hdrRunning=yes profiledRunning=yes -> still needed by a running game"),
+                format!("scan-rate everyMs=1000 was=250 gamesOnLists=2 running=1 paused=no -> {SLOW}"),
+            ],
+            rig.lines(),
+            "HDR first, then the scaling, then the mode, as the C# app does"
+        );
+        assert_eq!(Some(COMP), desktop(&rig, SCREEN_1), "within one look");
+        assert_eq!(Some(STATE_1.to_string()), res_state(&rig), "what a crash would put back");
+        assert!(said().is_empty(), "as wanted, from the start: nothing to say");
+        assert_eq!(
+            Some(contract::ActiveMode {
+                display: SCREEN_1.to_string(),
+                mode: COMP,
+                back: NATIVE,
+                ..Default::default()
+            }),
+            live(&e).active
+        );
+        assert!(rig.app.mode.lock().unwrap().is_some(), "what a dying thread would put back");
+
+        display_changed(&mut e);
+        let lines = rig.lines();
+        assert_eq!(vec!["display-changed", "display-recheck", "mode-check"], names(&lines));
+        assert!(lines[2].ends_with("-> keep (still in our mode)"), "{}", lines[2]);
+
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            vec![
+                format!("game-exit pid=4120 exe=cs2 running=0 hdrRunning=no profiledRunning=no ours={OURS}"),
+                format!("grace-start seconds=3 for=SDR ours={OURS} hdrOwned=1 running=0"),
+                "grace-fire afterSeconds=3".to_string(),
+                format!("settle hdrBack=yes modeBack=yes ours={OURS} running=0 hdrRunning=no profiledRunning=no strayScaling=-1"),
+                REVERT_1.to_string(),
+                RESTORE_1.to_string(),
+                OFF_1.to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!(
+            (Some(NATIVE), None),
+            (desktop(&rig, SCREEN_1), res_state(&rig)),
+            "back, and the file goes"
+        );
+        assert!(live(&e).active.is_none() && rig.app.mode.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn every_way_back_is_written_down() {
+        // The game set its own mode meanwhile: not ours to put back.
+        let (rig, mut e) = in_mode();
+        edit_fake(&rig, "current=2368x1332@240", "current=1920x1080@240");
+        display_changed(&mut e);
+        rig.lines();
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            format!(
+                r"revert display=\\.\DISPLAY1 ours={OURS} current=1920x1080@240 saved=2560x1440@240 -> mode left alone (the desktop is no longer in our mode: changed elsewhere, not ours to put back)"
+            ),
+            rig.lines()[4]
+        );
+        assert_eq!((Some(m(1920, 1080, 240)), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+
+        // Windows refuses the saved mode: still ours, remembered, and taken over by the game's next start.
+        let (rig, mut e) = profiled(
+            AREA,
+            &[&format!("{LG_MODES} refuse=2560x1440@240")],
+            &[(4120, "cs2.exe", 0.1, None)],
+        );
+        rig.lines();
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            vec![
+                format!(
+                    r"revert display=\\.\DISPLAY1 ours={OURS} current=2368x1332@240 saved=2560x1440@240 cds=failed(-1) now=2368x1332@240 -> FAILED to put back the saved mode"
+                ),
+                RESTORE_1.to_string(),
+                format!(
+                    r"revert display=\\.\DISPLAY1 ours={OURS} now=2368x1332@240 -> the desktop is still in our mode: remembered as ours (the next game that wants it, or the next start, takes it over)"
+                ),
+            ],
+            rig.lines()[4..7]
+        );
+        assert_eq!(Some(STATE_1.to_string()), res_state(&rig), "kept for the next start");
+        run(&[(4200, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert!(
+            lines.contains(&r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=2368x1332@240 area=- profileHz=240 current=2368x1332@240 saved=2560x1440@240 plan="as-wanted (2368x1332 at 240 Hz)" back=2560x1440@240 scalingBack=-1 picture=2368x1332>2560x1440/centred(2) -> taken over (the desktop is already in this mode, left there by this app when it couldn't be put back: tracked again, put back when the game closes)"#.to_string()),
+            "{lines:#?}"
+        );
+
+        // Our mode got saved in display settings (a Control Panel change mid-game): undone by saving the old one.
+        let (rig, mut e) = in_mode();
+        edit_fake(&rig, "saved=2560x1440@240", "saved=2368x1332@240");
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            format!(
+                r"revert display=\\.\DISPLAY1 ours={OURS} current=2368x1332@240 saved=2368x1332@240 back=2560x1440@240 cds=ok(0) now=2560x1440@240 -> put back by saving 2560x1440@240 (our temporary mode had been saved in display settings)"
+            ),
+            rig.lines()[4]
+        );
+        assert_eq!(
+            (Some(NATIVE), resolution::saved(&rig.app.data, SCREEN_1)),
+            (desktop(&rig, SCREEN_1), Some(NATIVE))
+        );
+
+        // ... and refused even that.
+        let (rig, mut e) = profiled(
+            AREA,
+            &[&format!("{LG_MODES} refuse=2560x1440@240")],
+            &[(4120, "cs2.exe", 0.1, None)],
+        );
+        edit_fake(&rig, "saved=2560x1440@240", "saved=2368x1332@240");
+        rig.lines();
+        game_closes(&mut e, 4120);
+        assert!(rig.lines()[4]
+            .ends_with("-> FAILED to put back by saving 2560x1440@240 (our temporary mode had been saved in display settings)"));
+    }
+
+    #[test]
+    fn a_stretch_is_looked_at_again_half_a_second_later() {
+        // Shown stretched at once: nothing to look at again.
+        let (rig, _e) = profiled(STRETCHED, &[LG_MODES], &[(4120, "cs2.exe", 0.1, None)]);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=1776x1332@240 area=2368x1332@240 profileHz=240 current=2560x1440@240 saved=2560x1440@240 plan="as-wanted (1776x1332 stretched over 2368x1332 at 240 Hz)" back=2560x1440@240 scalingBack=-1 how=one-step(sdc=0:signal=2560x1440) -> applied (stretched over the area)"#,
+                r"picture game=cs2 display=\\.\DISPLAY1 before=2560x1440>2560x1440/identity(1) after=1776x1332>2560x1440/identity(1) now=1776x1332@240 stretched=yes -> the desktop is stretched over the area",
+            ],
+            lines[5..7]
+        );
+        assert_eq!(None, timer(STRETCH_VERIFY));
+        assert_eq!(
+            Some(r"\\.\DISPLAY1|1776|1332|240|-1|2368|1332|\\?\DISPLAY#LG#1|2560|1440|240".to_string()),
+            res_state(&rig)
+        );
+
+        // Windows took it, but it doesn't show: looked at in 500 ms, set once more, then the plain area.
+        let (rig, mut e) = profiled(STRETCHED, &[&format!("{LG_MODES} hide-stretch")], &[(4120, "cs2.exe", 0.1, None)]);
+        assert_eq!(
+            r"picture game=cs2 display=\\.\DISPLAY1 before=2560x1440>2560x1440/identity(1) after=1776x1332>2560x1440/identity(1) now=1776x1332@240 stretched=no -> NOT stretched over the area after the switch: looked at again in 500 ms, then set once more or replaced by the plain area",
+            rig.lines()[6]
+        );
+        assert_eq!(Some(500), timer(STRETCH_VERIFY));
+        said();
+        e.on_timer(STRETCH_VERIFY);
+        let failed = "1776 × 1332 couldn't be stretched over 2368 × 1332 (the graphics driver didn't take it): playing at 2368 × 1332 without the stretch.";
+        assert_eq!(
+            vec![
+                format!(r"stretch-verify game=cs2 display=\\.\DISPLAY1 ours={STRETCH_OURS} now=1776x1332@240 picture=1776x1332>2560x1440/identity(1) stretched=no -> still not stretched over the area 500 ms after the switch: deciding like any lost mode, once"),
+                format!(r"mode-check how=StretchVerify game=cs2 display=\\.\DISPLAY1 ours={STRETCH_OURS} current=1776x1332@240 saved=2560x1440@240 back=2560x1440@240 picture=1776x1332>2560x1440/identity(1) stretched=no wasCentred=- retries=0/3 gaveUp=no sinceChangeMs=-1 -> reapply (our mode is set but no longer stretched over its area)"),
+                format!(r"reapply how=StretchVerify game=cs2 display=\\.\DISPLAY1 ours={STRETCH_OURS} was=1776x1332@240 saved=2560x1440@240 scaling=not-ours trace=one-step(sdc=0:signal=2560x1440) now=1776x1332@240 picture=1776x1332>2560x1440/identity(1) stretched=no retries=1/3 -> re-applied"),
+                format!(r"stretch-verify game=cs2 display=\\.\DISPLAY1 ours={STRETCH_OURS} now=1776x1332@240 picture=1776x1332>2560x1440/identity(1) stretched=no trace=one-step(sdc=0:signal=2560x1440) -> NOT stretched after setting it once more: falling back to the plain area"),
+                format!(r"fallback game=cs2 display=\\.\DISPLAY1 from={STRETCH_OURS} to=2368x1332@240 cds=ok(0) now=2368x1332@240 -> the plain area is set, 1:1, without the stretch"),
+                r"picture game=cs2 display=\\.\DISPLAY1 before=- after=2368x1332>2560x1440/centred(2) now=2368x1332@240 nvidia=unreadable(-1) -> centred 1:1 (the signal before the switch isn't known: not compared)".to_string(),
+                format!("hint text=\"{failed}\""),
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec![failed.to_string()], said());
+        let snap = e.snapshot();
+        assert_eq!(Some(failed), snap.games[0].problem.as_deref(), "on the game's page");
+        let active = snap.live.active.unwrap();
+        assert_eq!(
+            (COMP, None, false),
+            (active.mode, active.area, active.stretch_lost),
+            "the plain area now: no stretch left to lose"
+        );
+        assert_eq!(Some(STATE_1.to_string()), res_state(&rig));
+
+        // SetDisplayConfig refuses it: the plain area at once.
+        let (rig, _e) = profiled(STRETCHED, &[&format!("{LG_MODES} refuse-stretch")], &[(4120, "cs2.exe", 0.1, None)]);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=1776x1332@240 area=2368x1332@240 profileHz=240 current=2560x1440@240 saved=2560x1440@240 plan="as-wanted (1776x1332 stretched over 2368x1332 at 240 Hz)" pictureBefore=2560x1440>2560x1440/identity(1) scalingBack=-1 how=one-step(sdc=87:signal=2560x1440),set-mode(ok),aim(sdc=87:signal=2560x1440),restored now=2560x1440@240 -> the stretch FAILED (Windows refused it: one-step(sdc=87:signal=2560x1440),set-mode(ok),aim(sdc=87:signal=2560x1440),restored): falling back to the plain area"#.to_string(),
+                format!(r"fallback game=cs2 display=\\.\DISPLAY1 from={STRETCH_OURS} to=2368x1332@240 cds=ok(0) now=2368x1332@240 -> the plain area is set, 1:1, without the stretch"),
+                format!("hint text=\"{failed}\""),
+                r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=1776x1332@240 area=2368x1332@240 profileHz=240 current=2560x1440@240 saved=2560x1440@240 plan="as-wanted (1776x1332 stretched over 2368x1332 at 240 Hz)" back=2560x1440@240 scalingBack=-1 how=one-step(sdc=87:signal=2560x1440),set-mode(ok),aim(sdc=87:signal=2560x1440),restored,fallback(cds=ok(0)) -> applied (1:1, centred: the plain area, without the stretch)"#.to_string(),
+            ],
+            lines[5..9]
+        );
+        assert_eq!((Some(COMP), vec![failed.to_string()]), (desktop(&rig, SCREEN_1), said()));
+    }
+
+    #[test]
+    fn what_cant_be_had_is_said_once_per_start() {
+        // The rate the profile names doesn't exist: nothing switched, and what to create is said.
+        let (rig, mut e) = profiled("cs2.exe 2368x1332@165\r\n", &[LG_MODES], &[(4120, "cs2.exe", 0.1, None)]);
+        let missing = "No 2368 × 1332 at 165 Hz for Counter-Strike 2. Create it as a custom resolution in NVIDIA Control Panel.";
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=2368x1332@165 area=- profileHz=165 current=2560x1440@240 saved=2560x1440@240 plan="nothing (no 2368x1332 at 165 Hz (only at 144,240 Hz); the profile names the rate, so no other is used)" sizeExistsAtHz=144,240 areaExistsAtHz=- -> unavailable (the display has no 2368x1332 at 165 Hz: nothing switched)"#.to_string(),
+                format!("hint text=\"{missing}\""),
+                r"tracked pid=4120 exe=cs2 hdrSwitched=yes modeSwitched=no ours=- hdr=\\.\DISPLAY1:on:ours".to_string(),
+            ],
+            lines[4..7]
+        );
+        assert_eq!((vec![missing.to_string()], None), (said(), res_state(&rig)));
+        assert_eq!(Some(missing), e.snapshot().games[0].problem.as_deref(), "Game.problem");
+        // The same start again (a second process): quiet. A new start: said again.
+        run(&[(4120, "cs2.exe", 5.0, None), (4121, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert!(said().is_empty(), "once per start");
+        game_closes(&mut e, 4120);
+        game_closes(&mut e, 4121);
+        run(&[(4300, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(vec![missing.to_string()], said(), "the game was started again");
+
+        // No @Hz and the area only at a lower rate: played at that rate, and said.
+        let lower = r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG 27GR95QE|hdr primary|modes=2560x1440@240,2368x1332@144";
+        let (rig, _e) = profiled("cs2.exe 2368x1332\r\n", &[lower], &[(4120, "cs2.exe", 0.1, None)]);
+        assert_eq!(vec!["2368 × 1332 doesn't exist at 240 Hz: playing at 144 Hz.".to_string()], said());
+        assert_eq!(Some(m(2368, 1332, 144)), desktop(&rig, SCREEN_1));
+
+        // Windows refuses the mode.
+        let (rig, _e) = profiled(
+            AREA,
+            &[&format!("{LG_MODES} refuse=2368x1332@240")],
+            &[(4120, "cs2.exe", 0.1, None)],
+        );
+        assert_eq!(
+            r#"apply game=cs2 display=\\.\DISPLAY1 why=primary(no-remembered-screen) want=2368x1332@240 area=- profileHz=240 current=2560x1440@240 saved=2560x1440@240 plan="as-wanted (2368x1332 at 240 Hz)" pictureBefore=2560x1440>2560x1440/identity(1) scalingBack=-1 how=cds=failed(-1) now=2560x1440@240 -> failed (Windows refused the mode: cds=failed(-1))"#,
+            rig.lines()[5]
+        );
+        assert_eq!(
+            (
+                vec!["Couldn't switch to 2368 × 1332 at 240 Hz for Counter-Strike 2.".to_string()],
+                None
+            ),
+            (said(), res_state(&rig))
+        );
+    }
+
+    #[test]
+    fn the_mode_is_kept_while_the_game_runs() {
+        // Windows resets it: set again three times a minute, then given up, said once.
+        let (rig, mut e) = in_mode();
+        for retries in 1..=4 {
+            edit_fake(&rig, "current=2368x1332@240", "current=2560x1440@240");
+            display_changed(&mut e);
+            let lines = rig.lines();
+            if retries <= 3 {
+                assert_eq!(
+                    format!(
+                        r"mode-check how=DisplayChange game=cs2 display=\\.\DISPLAY1 ours={OURS} current=2560x1440@240 saved=2560x1440@240 back=2560x1440@240 picture=2560x1440>2560x1440/identity(1) stretched=- wasCentred=yes retries={}/3 gaveUp=no sinceChangeMs=-1 -> reapply (Windows or the driver reset it to the saved mode)",
+                        retries - 1
+                    ),
+                    lines[2]
+                );
+                assert_eq!(
+                    format!(
+                        r"reapply how=DisplayChange game=cs2 display=\\.\DISPLAY1 ours={OURS} was=2560x1440@240 saved=2560x1440@240 scaling=not-ours trace=cds=ok(0) now=2368x1332@240 picture=2368x1332>2560x1440/centred(2) stretched=- retries={retries}/3 -> re-applied"
+                    ),
+                    lines[3]
+                );
+            } else {
+                assert!(
+                    lines[2].ends_with("-> give-up (re-applied 3 times in the last 60 s: not re-applied)"),
+                    "{}",
+                    lines[2]
+                );
+            }
+        }
+        assert_eq!(
+            vec!["Windows keeps resetting the resolution, so 2368 × 1332 for Counter-Strike 2 isn't set again for now. If the game is in exclusive fullscreen at 2560 × 1440, set it to 2368 × 1332 or to borderless.".to_string()],
+            said()
+        );
+        display_changed(&mut e);
+        assert!(said().is_empty(), "said once");
+        assert_eq!(Some(NATIVE), desktop(&rig, SCREEN_1), "not fought any more");
+
+        // The game set its own mode: left alone, and said.
+        let (rig, mut e) = in_mode();
+        edit_fake(&rig, "current=2368x1332@240", "current=1920x1080@240");
+        display_changed(&mut e);
+        assert!(rig.lines()[2].ends_with("-> game-own-mode (neither ours nor the saved mode: the game set its own, left alone)"));
+        assert_eq!(
+            vec!["Counter-Strike 2 set its own display mode (1920 × 1080), so the screen isn't at 2368 × 1332 while it shows. Display Switch leaves the game's mode alone: set the game to 2368 × 1332 or to borderless for the whole area.".to_string()],
+            said()
+        );
+        assert_eq!(Some(m(1920, 1080, 240)), desktop(&rig, SCREEN_1));
+
+        // The user changed the settings: let go of, the state file goes, nothing is put back.
+        let (rig, mut e) = in_mode();
+        edit_fake(
+            &rig,
+            "current=2368x1332@240 saved=2560x1440@240",
+            "current=1920x1080@240 saved=1920x1080@240",
+        );
+        display_changed(&mut e);
+        let lines = rig.lines();
+        assert!(lines[2]
+            .ends_with("-> user-changed (the saved mode itself changed: display settings were changed on purpose, our mode is let go of)"));
+        assert_eq!(
+            format!(
+                r"mode-let-go game=cs2 display=\\.\DISPLAY1 ours={OURS} saved=1920x1080@240 was=2560x1440@240 -> no longer ours: nothing more is switched or put back for it but the NVIDIA scaling"
+            ),
+            lines[3]
+        );
+        assert_eq!(
+            vec!["The display settings were changed while Counter-Strike 2 runs, so Display Switch has let go of 2368 × 1332. Restart the game to switch again.".to_string()],
+            said()
+        );
+        assert_eq!((None, None), (res_state(&rig), live(&e).active));
+        game_closes(&mut e, 4120);
+        assert_eq!(NO_MODE, rig.lines()[4]);
+        assert_eq!(Some(m(1920, 1080, 240)), desktop(&rig, SCREEN_1), "the user's mode stays");
+
+        // The scan leaves a display change under a second old to the check.
+        let (rig, mut e) = in_mode();
+        edit_fake(&rig, "current=2368x1332@240", "current=2560x1440@240");
+        e.posted(tray::DISPLAY_CHANGED, 32);
+        rig.lines();
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert!(rig.lines().is_empty(), "nothing decided mid-burst");
+        assert_eq!(Some(NATIVE), desktop(&rig, SCREEN_1));
+    }
+
+    #[test]
+    fn the_mode_follows_the_window_three_times_per_start() {
+        let (rig, mut e) = profiled(AREA, &[LG_MODES, DELL_MODES], &[(4120, "cs2.exe", 0.1, Some(SCREEN_1))]);
+        rig.lines();
+        let mut moved = 0;
+        for screen in [SCREEN_2, SCREEN_1, SCREEN_2, SCREEN_1] {
+            for look in 0..2 {
+                run(&[(4120, "cs2.exe", 5.0, Some(screen))]);
+                e.last_chores = -1;
+                e.on_timer(SCAN);
+                let lines = rig.lines();
+                let follow: Vec<&String> = lines.iter().filter(|l| l.starts_with("mode-follow")).collect();
+                if moved == 3 {
+                    // Said at the first look; the same decision isn't logged again.
+                    let staying = format!(
+                        r"mode-follow game=cs2 from=\\.\DISPLAY2 windowOn=\\.\DISPLAY1 ours={OURS} moves=3/3 -> the game's window is on another screen, but the resolution already followed it 3 times since the game started: staying"
+                    );
+                    assert_eq!(if look == 0 { vec![&staying] } else { vec![] }, follow);
+                } else if look == 0 {
+                    assert_eq!(1, follow.len(), "{lines:#?}");
+                    assert!(follow[0].ends_with("the resolution follows if it is still there at the next look"));
+                } else {
+                    moved += 1;
+                    assert!(follow.last().unwrap().ends_with("-> moved"), "{follow:?}");
+                    assert_eq!(Some(COMP), desktop(&rig, screen), "move {moved}");
+                }
+            }
+        }
+        assert_eq!(
+            (Some(NATIVE), Some(COMP)),
+            (desktop(&rig, SCREEN_1), desktop(&rig, SCREEN_2)),
+            "the fourth time it stays"
+        );
+        game_closes(&mut e, 4120);
+        assert_eq!((Some(m(2560, 1440, 144)), None), (desktop(&rig, SCREEN_2), res_state(&rig)));
+    }
+
+    #[test]
+    fn a_mode_left_by_a_killed_run_is_put_back_or_taken_over() {
+        let left = LG_MODES.replace("inches=27", "inches=27 current=2368x1332@240 saved=2368x1332@240");
+        // No game: put back at the start, by saving the mode recorded, since ours is what is saved.
+        let rig = setup(&[CS2], &[&left]);
+        fs::write(rig.dir.join("resolutions.txt"), AREA).unwrap();
+        fs::write(rig.dir.join("resolution.state"), STATE_1).unwrap();
+        run(&[]);
+        let _e = Engine::start(rig.app);
+        assert_eq!(
+            vec![
+                r#"recover-mode display=\\.\DISPLAY1 ours=2368x1332@240(game=?,scalingBack=-1) saved=2368x1332@240 recorded=2560x1440@240 back=2560x1440@240 backFrom="the mode resolution.state recorded (our temporary mode is what is saved in display settings)" inOurMode=yes -> the desktop is still in the mode a previous run set: taken over (a running profiled game adopts it, otherwise it is put back)"#,
+                "startup-revert ours=2368x1332@240(game=?,scalingBack=-1) strayScaling=-1 -> no profiled game is running: putting back what a previous run left",
+                r"revert display=\\.\DISPLAY1 ours=2368x1332@240(game=?,scalingBack=-1) current=2368x1332@240 saved=2368x1332@240 back=2560x1440@240 cds=ok(0) now=2560x1440@240 -> put back by saving 2560x1440@240 (our temporary mode had been saved in display settings)",
+                RESTORE_1,
+            ],
+            rig.lines()[1..5]
+        );
+        assert_eq!((Some(NATIVE), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+
+        // The game still runs: it adopts the mode, which goes back when it closes.
+        let rig = setup(&[CS2], &[&left]);
+        fs::write(rig.dir.join("resolutions.txt"), AREA).unwrap();
+        fs::write(rig.dir.join("resolution.state"), STATE_1).unwrap();
+        run(&[(4120, "cs2.exe", 600.0, None)]);
+        let mut e = Engine::start(rig.app);
+        let lines = rig.lines();
+        assert_eq!(
+            r"apply game=cs2 want=2368x1332@240 display=\\.\DISPLAY1 current=2368x1332@240 saved=2368x1332@240 ours=2368x1332@240(game=cs2,scalingBack=-1) inOurMode=yes matchesProfile=yes -> the mode a previous run left is this game's: taken over for it; the desktop is in it: nothing to set",
+            lines.iter().find(|l| l.starts_with("apply")).unwrap()
+        );
+        assert!(!names(&lines).contains(&"startup-revert"), "a profiled game runs");
+        assert_eq!(Some(STATE_1.to_string()), res_state(&rig));
+        game_closes(&mut e, 4120);
+        assert_eq!((Some(NATIVE), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+
+        // The mode is gone (a reboot) or the file is broken: the app starts, nothing is switched.
+        let broken: [&[u8]; 5] = [
+            b"",
+            b"\\\\.\\DISPLAY1|x|1|1",
+            b"\\\\.\\DISPLAY9|2368|1332|240",
+            &[b'|'; 3000],
+            b"\xff\xfe\x00|2368|1332\n\x01",
+        ];
+        for (n, bytes) in broken.into_iter().enumerate() {
+            let rig = setup(&[CS2], &[LG_MODES]);
+            fs::write(rig.dir.join("resolution.state"), bytes).unwrap();
+            run(&[]);
+            let _e = Engine::start(rig.app);
+            let lines = rig.lines();
+            assert_eq!(
+                vec!["start", "recover-mode", "startup-revert", "revert", "scan-rate"],
+                names(&lines),
+                "file {n}"
+            );
+            let outcome = if n == 2 {
+                r"recover-mode display=\\.\DISPLAY9 stateMode=2368x1332@240 current=- scalingBack=-1 -> the mode a previous run set is gone: nothing left to put back"
+            } else {
+                "recover-mode -> resolution.state isn't readable as one: deleted, nothing taken over"
+            };
+            assert_eq!(outcome, lines[1], "file {n}");
+            assert_eq!((None, Some(NATIVE)), (res_state(&rig), desktop(&rig, SCREEN_1)), "file {n}");
+        }
+    }
+
+    #[test]
+    fn pause_steam_recording_exit_and_unplugging_each_do_as_the_c_sharp_app() {
+        // Pause puts the mode back at once; resume sets it again.
+        let (rig, mut e) = in_mode();
+        e.send(Command::SetPaused(true));
+        assert_eq!(
+            vec![
+                format!("pause ours={OURS} hdrOwned=1 running=1 -> everything this app switched goes back now"),
+                REVERT_1.to_string(),
+                RESTORE_1.to_string(),
+                OFF_1.to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!((Some(NATIVE), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+        e.send(Command::SetPaused(false));
+        let lines = rig.lines();
+        assert_eq!(vec!["resume", "hdr-on", "scaling-take", "apply", "picture", "hint"], names(&lines));
+        assert_eq!(Some(COMP), desktop(&rig, SCREEN_1));
+
+        // Exit puts it back.
+        e.exit();
+        assert_eq!(
+            vec![
+                format!("exit ours={OURS} hdrOwned=1 running=1 -> putting back whatever is still switched"),
+                format!("settle hdrBack=yes modeBack=yes ours={OURS} running=0 hdrRunning=no profiledRunning=no strayScaling=-1"),
+                REVERT_1.to_string(),
+                RESTORE_1.to_string(),
+                OFF_1.to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!((Some(NATIVE), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+
+        // A dying thread puts it back without the engine, once.
+        let (rig, e) = in_mode();
+        let app = rig.app;
+        std::thread::spawn(move || put_back(app)).join().unwrap();
+        assert_eq!(vec![REVERT_1, RESTORE_1, OFF_1], rig.lines());
+        assert_eq!((Some(NATIVE), None), (desktop(&rig, SCREEN_1), res_state(&rig)));
+        put_back(app);
+        assert_eq!(vec![NO_MODE], rig.lines());
+        drop(e);
+
+        // Steam's Play: the mode is set before the game's process exists.
+        let rig = setup(&[CS2], &[LG_MODES]);
+        fs::write(rig.dir.join("resolutions.txt"), AREA).unwrap();
+        install_steam(&rig);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        play(&mut e, 730);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                "steam-running",
+                "launch",
+                "hdr-on",
+                "scaling-take",
+                "apply",
+                "picture",
+                "steam-prelaunch"
+            ],
+            names(&lines)
+        );
+        assert_eq!(
+            format!("steam-prelaunch exe=cs2 hdrSwitched=yes modeSwitched=yes ours={OURS} -> waiting up to 60 s for the game's process"),
+            lines[6]
+        );
+        assert_eq!(Some(COMP), desktop(&rig, SCREEN_1));
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert!(rig.lines().contains(&format!(r"apply game=cs2 want=2368x1332@240 display=\\.\DISPLAY1 current=2368x1332@240 saved=2560x1440@240 ours={OURS} inOurMode=yes matchesProfile=yes -> already held for this game; the desktop is in it: nothing to set")));
+
+        // The recording hold switches HDR off and leaves the resolution as it is.
+        let rig = setup(&[CS2], &[LG_MODES]);
+        fs::write(rig.dir.join("resolutions.txt"), AREA).unwrap();
+        rig.app.data.write_int("SdrWhileRecording", 1);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        run(&[(4120, "cs2.exe", 3.0, None), (77, "obs64.exe", 0.1, None)]);
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert_eq!(vec!["recorder", "hdr-off", "mode-check", "keep-mode"], names(&rig.lines()));
+        assert_eq!((vec![false], Some(COMP)), (rig.hdr(), desktop(&rig, SCREEN_1)));
+
+        // The display is unplugged mid-game: nothing to decide while it is gone, nothing to put back after.
+        let (rig, mut e) = profiled(AREA, &[LG_MODES, DELL_MODES], &[(4120, "cs2.exe", 0.1, None)]);
+        rig.lines();
+        fs::write(rig.dir.join("displays.fake"), DELL_MODES).unwrap();
+        display_changed(&mut e);
+        assert!(rig.lines()[2].ends_with("-> wait (Windows gives no current mode: the display is off or gone)"));
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            format!(
+                r"revert display=\\.\DISPLAY1 ours={OURS} current=- saved=- -> mode left alone (the desktop is no longer in our mode: changed elsewhere, not ours to put back)"
+            ),
+            rig.lines()[4]
+        );
+        assert_eq!(None, res_state(&rig));
+    }
+
+    #[test]
+    fn resolutions_txt_is_saved_as_the_c_sharp_app_saves_it_and_applies_at_once() {
+        let (rig, mut e) = profiled(
+            "# mine\r\ncs2.exe 2368x1332@240   # CS2\r\n",
+            &[LG_MODES],
+            &[(4120, "cs2.exe", 0.1, None)],
+        );
+        rig.lines();
+        let file = || fs::read_to_string(rig.dir.join("resolutions.txt")).unwrap();
+        e.send(Command::SetArea {
+            exe: "cs2".to_string(),
+            mode: Some(m(1920, 1080, 240)),
+        });
+        assert_eq!(
+            "\u{feff}# mine\r\ncs2.exe                             1920x1080@240    # Steam: Counter-Strike 2\r\n",
+            file(),
+            "a changed line rewritten in its place, with games.txt's name"
+        );
+        assert_eq!(
+            vec![
+                "profiles-changed",
+                "revert",
+                "scaling-restore",
+                "scaling-take",
+                "apply",
+                "picture",
+                "hint"
+            ],
+            names(&rig.lines())
+        );
+        assert_eq!(Some(m(1920, 1080, 240)), desktop(&rig, SCREEN_1), "applied at once");
+
+        e.send(Command::SetStretch {
+            exe: "cs2".to_string(),
+            mode: Some(m(1776, 1080, 0)),
+        });
+        assert_eq!(
+            "\u{feff}# mine\r\ncs2.exe                             1920x1080@240    stretch 1776x1080  # Steam: Counter-Strike 2\r\n",
+            file()
+        );
+        e.send(Command::SetArea {
+            exe: "cs2".to_string(),
+            mode: None,
+        });
+        assert_eq!("\u{feff}# mine\r\n", file(), "switched off: the line goes, the note stays");
+        assert_eq!(
+            (Some(NATIVE), None),
+            (desktop(&rig, SCREEN_1), res_state(&rig)),
+            "and the mode goes back"
+        );
+
+        // Edited by hand while the game runs: applied once the watcher's wait is over.
+        rig.lines();
+        fs::write(rig.dir.join("resolutions.txt"), "cs2.exe 2368 × 1332 @ 240 Hz # by hand\r\n").unwrap();
+        e.on_timer(RELOAD);
+        assert!(names(&rig.lines()).contains(&"apply"));
+        assert_eq!(Some(COMP), desktop(&rig, SCREEN_1));
+    }
+
+    #[test]
+    fn the_snapshot_shows_the_harness_running_and_stretch_states() {
+        let rig = setup(&HARNESS, &[LG_MODES]);
+        fs::write(
+            rig.dir.join("resolutions.txt"),
+            "cs2.exe 2368x1332@240\r\nvalorant.exe 2368x1332@240 stretch 1776x1332\r\n",
+        )
+        .unwrap();
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        let back = Some(NATIVE);
+        // running: the C# sample's app.res for cs2, with NVIDIA's scaling taken (ScalingBack 2).
+        e.res = Some(Held::new(SCREEN_1, r"\\?\DISPLAY#LG#1", COMP, back, None, "cs2", 2));
+        assert_eq!(
+            Some(contract::ActiveMode {
+                display: SCREEN_1.to_string(),
+                mode: COMP,
+                area: None,
+                back: NATIVE,
+                scaling_taken: true,
+                stretch_lost: false,
+            }),
+            live(&e).active,
+            "running"
+        );
+        // stretch: valorant, 1776×1332 stretched over the area, scaling not taken (ScalingBack -1).
+        let own = m(1776, 1332, 240);
+        e.res = Some(Held::new(SCREEN_1, r"\\?\DISPLAY#LG#1", own, back, Some(COMP), "valorant", -1));
+        assert_eq!(
+            Some(contract::ActiveMode {
+                display: SCREEN_1.to_string(),
+                mode: own,
+                area: Some(COMP),
+                back: NATIVE,
+                scaling_taken: false,
+                stretch_lost: false,
+            }),
+            live(&e).active,
+            "stretch"
+        );
+        let snap = e.snapshot();
+        let row = |exe: &str| snap.games.iter().find(|g| g.exe == exe).unwrap().clone();
+        assert_eq!(
+            (Some(COMP), None, None, SCREEN_1.to_string()),
+            (row("cs2").area, row("cs2").stretch, row("cs2").problem, row("cs2").display)
+        );
+        assert_eq!(
+            (Some(COMP), Some(m(1776, 1332, 0))),
+            (row("valorant").area, row("valorant").stretch)
+        );
+        assert_eq!((None, None), (row("bg3").area, row("bg3").stretch));
+        assert_eq!(
+            contract::Display {
+                gdi: SCREEN_1.to_string(),
+                name: "LG 27GR95QE".to_string(),
+                primary: true,
+                panel: Some(m(2560, 1440, 0)),
+                current: Some(NATIVE),
+                inches: 27.0,
+                modes: [(2560, 1440), (2368, 1332), (1776, 1332), (1920, 1080)]
+                    .into_iter()
+                    .flat_map(|(w, h)| [m(w, h, 240), m(w, h, 144)])
+                    .collect(),
+                nvidia: false,
+            },
+            snap.displays[0],
+            "largest first, each size at its rates"
+        );
+        e.res = None;
+    }
+
+    fn m(width: i32, height: i32, hz: i32) -> Mode {
+        Mode { width, height, hz }
     }
 }
