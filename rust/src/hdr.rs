@@ -4,10 +4,14 @@
 //!
 //! In a test run (HDRSWITCH_DATA set) a file `displays.fake` in the data folder stands in for the real displays, so
 //! the whole switch can be watched on a PC without an HDR screen; elsewhere than Windows it is the only displays
-//! there are. A line of it: `\\.\DISPLAY1|\\?\DISPLAY#FAKE#1|Fake HDR|hdr on primary` (GDI name, device path, the
-//! monitor's name, then any of: hdr = can do HDR, on, primary, refuse = Windows refuses to switch it), and
-//! optionally a fifth field: the display's modes, for the competitive resolution (described in resolution.rs). A
-//! display without one has no modes in a test run: a test run never sets a real display's mode.
+//! there are. A line of it: `\\.\DISPLAY1|\\?\DISPLAY#FAKE#1|Fake HDR|hdr on primary sdr=3000 nvidia=2` (GDI name,
+//! device path, the monitor's name, then any of: hdr = can do HDR, on, primary, refuse = Windows refuses to switch
+//! it, sdr=N = its SDR white level in Windows' raw unit (1000 is 80 nits; without it the level can't be read or set),
+//! nvidia=N = NVIDIA's scaling setting (2 Full screen, 3 No scaling; without it, or with anything but a number, there
+//! is no NVIDIA driver for it), refuse-nvidia = the driver refuses to change that setting), and optionally a fifth
+//! field: the display's modes, for the competitive resolution (described in resolution.rs). A display without one has
+//! no modes in a test run: a test run never sets a real display's mode. The app writes a level or setting it changes
+//! back to the line; a script plays "the user moved the slider" or "changed the setting" by writing another number.
 
 use std::collections::HashMap;
 
@@ -240,6 +244,51 @@ pub fn write_fake_modes(data: &Data, gdi: &str, modes: &str) {
     }
 }
 
+/// The display's SDR white level, Windows' "SDR content brightness", in its raw unit (1000 = 80 nits), or -1.
+pub fn sdr_white(data: &Data, display: &Display) -> i32 {
+    match fake(data) {
+        Some(fakes) => fakes.iter().find(|f| f.display.same(display)).map_or(-1, |f| f.sdr),
+        None => win::sdr_white(display),
+    }
+}
+
+/// Sets the SDR white level, as Windows' own slider does. False if Windows refused.
+pub fn set_sdr_white(data: &Data, display: &Display, level: i32) -> bool {
+    let Some(mut fakes) = fake(data) else {
+        return win::set_sdr_white(display, level);
+    };
+    match fakes.iter_mut().find(|f| f.display.same(display) && f.sdr >= 0) {
+        Some(f) => f.sdr = level,
+        None => return false,
+    }
+    write_fakes(data, &fakes)
+}
+
+/// The made-up display's NVIDIA scaling setting (-1: none, or no such display), if made-up displays stand in for the
+/// real ones.
+pub fn fake_scaling(data: &Data, gdi: &str) -> Option<i32> {
+    Some(fake(data)?.iter().find(|f| f.display.gdi == gdi).map_or(-1, |f| f.nvidia))
+}
+
+/// Sets the made-up display's NVIDIA scaling setting, if made-up displays stand in for the real ones: false for one
+/// without the setting, or one that refuses it.
+pub fn set_fake_scaling(data: &Data, gdi: &str, scaling: i32) -> Option<bool> {
+    let mut fakes = fake(data)?;
+    match fakes.iter_mut().find(|f| f.display.gdi == gdi && f.nvidia >= 0 && !f.refuse_nvidia) {
+        Some(f) => f.nvidia = scaling,
+        None => return Some(false),
+    }
+    Some(write_fakes(data, &fakes))
+}
+
+/// The display with its device path read, so a .state file's id finds it (the C#'s Display.Id reads it on demand).
+pub fn identified(data: &Data, mut display: Display) -> Display {
+    if display.path.is_empty() {
+        display.path = names(data, &display).1;
+    }
+    display
+}
+
 /// The main display's GDI name (.NET's Screen.PrimaryScreen.DeviceName).
 pub fn primary_gdi(data: &Data) -> String {
     match fake(data) {
@@ -267,6 +316,10 @@ struct Fake {
     primary: bool,
     refuse: bool,
     modes: String,
+    /// The SDR white level, and NVIDIA's scaling setting; -1: none.
+    sdr: i32,
+    nvidia: i32,
+    refuse_nvidia: bool,
 }
 
 impl Fake {
@@ -276,8 +329,11 @@ impl Fake {
             (self.display.on, "on"),
             (self.primary, "primary"),
             (self.refuse, "refuse"),
+            (self.refuse_nvidia, "refuse-nvidia"),
         ];
-        let flags: Vec<&str> = flags.iter().filter(|(set, _)| *set).map(|(_, word)| *word).collect();
+        let mut flags: Vec<String> = flags.iter().filter(|(set, _)| *set).map(|(_, word)| word.to_string()).collect();
+        flags.extend((self.sdr >= 0).then(|| format!("sdr={}", self.sdr)));
+        flags.extend((self.nvidia >= 0).then(|| format!("nvidia={}", self.nvidia)));
         let line = format!("{}|{}|{}|{}", self.display.gdi, self.display.path, self.name, flags.join(" "));
         if self.modes.is_empty() {
             line
@@ -303,6 +359,10 @@ fn fake(data: &Data) -> Option<Vec<Fake>> {
             _ => return None,
         };
         let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
+        let number = |key: &str| {
+            let mut values = flags.split_whitespace().filter_map(|word| word.strip_prefix(key));
+            values.find_map(|n| n.parse::<i32>().ok()).filter(|n| *n >= 0).unwrap_or(-1)
+        };
         Some(Fake {
             display: Display {
                 adapter: (0, 0),
@@ -316,6 +376,9 @@ fn fake(data: &Data) -> Option<Vec<Fake>> {
             primary: has("primary"),
             refuse: has("refuse"),
             modes: modes.trim().to_string(),
+            sdr: number("sdr="),
+            nvidia: number("nvidia="),
+            refuse_nvidia: has("refuse-nvidia"),
         })
     };
     let mut fakes: Vec<Fake> = lines.iter().filter_map(fake).collect();
@@ -346,6 +409,14 @@ mod win {
     pub fn names(_: &Display) -> (Option<String>, String) {
         (None, String::new())
     }
+
+    pub fn sdr_white(_: &Display) -> i32 {
+        -1
+    }
+
+    pub fn set_sdr_white(_: &Display, _: i32) -> bool {
+        false
+    }
 }
 
 /// The Windows display configuration API.
@@ -354,8 +425,9 @@ mod win {
     use super::Display;
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
         DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     };
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINT};
@@ -366,6 +438,15 @@ mod win {
     const SET_ADVANCED_COLOR_STATE: i32 = 10;
     const GET_ADVANCED_COLOR_INFO_2: i32 = 15;
     const SET_HDR_STATE: i32 = 16;
+    const SET_SDR_WHITE_LEVEL: i32 = 0xFFFF_FFEE_u32 as i32;
+
+    /// What Windows' SDR content brightness slider sends: the header, the level, and whether it is the final one.
+    #[repr(C)]
+    struct SetWhite {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        level: u32,
+        last: u8,
+    }
 
     /// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2; without `active` it is DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO.
     #[repr(C)]
@@ -498,6 +579,36 @@ mod win {
         })
     }
 
+    pub fn sdr_white(display: &Display) -> i32 {
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL.0,
+                size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(),
+                luid(display),
+                display.target,
+            ),
+            SDRWhiteLevel: 0,
+        };
+        // SAFETY: a whole packet, its size in its header, alive for the call.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 {
+            white.SDRWhiteLevel as i32 // Why: the C# casts the unsigned level to int the same way
+        } else {
+            -1
+        }
+    }
+
+    /// Not in Windows' documentation: device info type 0xFFFFFFEE is what the Settings slider itself uses (as do
+    /// tools such as Twinkle Tray), with `last` meaning the value is kept, not a preview.
+    pub fn set_sdr_white(display: &Display, level: i32) -> bool {
+        let white = SetWhite {
+            header: header(SET_SDR_WHITE_LEVEL, size_of::<SetWhite>(), luid(display), display.target),
+            level: level as u32,
+            last: 1,
+        };
+        // SAFETY: a whole packet, its size in its header, alive for the call.
+        unsafe { DisplayConfigSetDeviceInfo(&white.header) == 0 }
+    }
+
     pub fn primary_gdi() -> String {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -542,7 +653,16 @@ mod win {
             size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(),
             "DISPLAYCONFIG_TARGET_DEVICE_NAME is 420 bytes, as in the Windows SDK"
         );
-        assert_eq!((36, 24), (size_of::<Colour>(), size_of::<State>()), "the packets written out here");
+        assert_eq!(
+            (36, 24, 28, 24),
+            (
+                size_of::<Colour>(),
+                size_of::<State>(),
+                size_of::<SetWhite>(),
+                size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()
+            ),
+            "the packets written out here, as .NET lays them out"
+        );
     }
 }
 
@@ -1109,6 +1229,59 @@ pub(crate) mod tests {
     }
 
     // ---- the made-up displays ----
+
+    #[test]
+    fn a_made_up_displays_sdr_level_and_nvidia_setting_are_read_and_written_back() {
+        let dir = TempDir::new();
+        let data = crate::data::locate(Some(dir.join("").into_os_string()));
+        let lines = [
+            r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG|hdr primary sdr=2000 nvidia=2|modes=2560x1440@240",
+            r"\\.\DISPLAY2|\\?\DISPLAY#X#2|X|hdr nvidia=3 refuse-nvidia",
+            r"\\.\DISPLAY3|\\?\DISPLAY#Y#3|Y|hdr nvidia=x sdr=-5",
+        ];
+        std::fs::write(dir.join(FAKE_FILE), lines.join("\r\n")).unwrap();
+        let d = all(&data);
+        let (one, two, three) = (r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3");
+        assert_eq!(
+            (2000, -1, -1),
+            (sdr_white(&data, &d[0]), sdr_white(&data, &d[1]), sdr_white(&data, &d[2])),
+            "a level; none; anything but a level is none"
+        );
+        assert_eq!(
+            (Some(2), Some(3), Some(-1), Some(-1)),
+            (
+                fake_scaling(&data, one),
+                fake_scaling(&data, two),
+                fake_scaling(&data, three),
+                fake_scaling(&data, r"\\.\DISPLAY9")
+            ),
+            "a setting; a setting; no NVIDIA driver; no such display"
+        );
+        assert!(
+            set_sdr_white(&data, &d[0], 3000) && !set_sdr_white(&data, &d[1], 3000),
+            "set where there is a level"
+        );
+        assert_eq!(
+            (Some(true), Some(false), Some(false)),
+            (
+                set_fake_scaling(&data, one, 3),
+                set_fake_scaling(&data, two, 2),
+                set_fake_scaling(&data, three, 3)
+            ),
+            "taken; refused; no driver"
+        );
+        assert!(set(&data, &d[0], true), "and HDR switched on the same line");
+        let text = std::fs::read_to_string(dir.join(FAKE_FILE)).unwrap();
+        assert_eq!(
+            vec![
+                r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG|hdr on primary sdr=3000 nvidia=3|modes=2560x1440@240",
+                r"\\.\DISPLAY2|\\?\DISPLAY#X#2|X|hdr refuse-nvidia nvidia=3",
+                r"\\.\DISPLAY3|\\?\DISPLAY#Y#3|Y|hdr",
+            ],
+            text.split("\r\n").collect::<Vec<_>>(),
+            "every word written back with what the app changed"
+        );
+    }
 
     #[test]
     fn made_up_displays_stand_in_for_real_ones_only_in_a_test_run() {

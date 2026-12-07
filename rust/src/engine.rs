@@ -5,7 +5,9 @@
 //! while recording" on, a recording app that runs (recording.rs) holds HDR off: HDR this app turned on goes back at
 //! once, nothing switches it on meanwhile, and a game that still runs gets it back when the recorder closes. A game
 //! with a competitive resolution (resolutions.txt) gets its display mode the same way, kept while it runs and put
-//! back after the wait (engine/modes.rs, with the rules in resolution.rs).
+//! back after the wait (engine/modes.rs, with the rules in resolution.rs), and NVIDIA's scaling set to No scaling
+//! meanwhile (nvidia.rs). A game with its own SDR brightness (brightness.txt) gets that level while it runs with HDR
+//! on, and the level from before comes back when it closes (engine/bright.rs, with the rules in brightness.rs).
 //!
 //! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
 //! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
@@ -24,8 +26,9 @@ use crate::games::{self, ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
 use crate::resolution::{Held, How, Take};
 use crate::switchlog::{kv, then};
-use crate::{recording, resolution, scan, steam, tray, App, VERSION};
+use crate::{brightness, recording, resolution, scan, steam, tray, App, VERSION};
 
+mod bright;
 mod modes;
 
 // The timers, which tick at the tray icon's window.
@@ -207,6 +210,17 @@ pub struct Engine {
     /// What ChangeDisplaySettingsEx answered last, and how the last stretch went: for the log only.
     last_cds: i32,
     last_stretch: Option<String>,
+
+    // ---- SDR brightness (engine/bright.rs) ----
+    /// Game → its own SDR level, a slider position 0…100, from brightness.txt.
+    brightness: BTreeMap<String, i32>,
+    /// The display whose level this app changed: its id, which a reboot keeps.
+    bright_key: Option<String>,
+    /// Its level before (raw, see hdr::sdr_white), or -1: nothing changed; and the level this app set.
+    bright_back: i32,
+    bright_set: i32,
+    /// The display whose level the user moved during the game: left alone until no game wants a level.
+    bright_left: Option<String>,
 }
 
 thread_local! {
@@ -261,8 +275,9 @@ fn programs() -> Vec<String> {
 }
 
 /// For the end-to-end tests, and only in a test run: a command as the flyout will send it (1: pause or resume, 2:
-/// the wait in seconds, 3: scan for games, 4: SDR while recording on or off; anything else: none), and then
-/// everything the flyout would be given, written to snapshot.txt in the data folder.
+/// the wait in seconds, 3: scan for games, 4: SDR while recording on or off, 5: the SDR brightness of the first game
+/// on the HDR list, below 0 for Windows' own; anything else: none), and then everything the flyout would be given,
+/// written to snapshot.txt in the data folder.
 pub fn test_command(app: &App, what: usize, value: isize) {
     let host = host();
     match what {
@@ -270,6 +285,12 @@ pub fn test_command(app: &App, what: usize, value: isize) {
         2 => (host.send)(Command::SetDelay(value as i32)),
         3 => (host.send)(Command::ScanForGames),
         4 => (host.send)(Command::SetSdrWhileRecording(value != 0)),
+        5 => {
+            if let Some(exe) = with(|e| e.list.games.first().cloned()).flatten() {
+                let level = (value >= 0).then_some(value as i32);
+                (host.send)(Command::SetBrightness { exe, level });
+            }
+        }
         _ => {}
     }
     let text = format!("{:#?}\r\nprograms: {:?}\r\n", (host.snapshot)(), (host.programs)());
@@ -334,9 +355,11 @@ fn save_owned(app: &App, owned: &[Display]) {
 }
 
 /// Everything the app switched goes back, without the engine: the process is ending on an error, or the engine is in
-/// the middle of something. The mode first (switching HDR off resets it anyway), then HDR. From any thread.
+/// the middle of something. The mode first (switching HDR off resets it anyway), then the SDR brightness, then HDR.
+/// From any thread.
 pub fn put_back(app: &App) {
     modes::put_back(app);
+    bright::put_back(app);
     let mut owned = app.owned.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if owned.is_empty() {
         return;
@@ -399,11 +422,17 @@ impl Engine {
             last_check: -1,
             last_cds: 0,
             last_stretch: None,
+            brightness: BTreeMap::new(),
+            bright_key: None,
+            bright_back: -1,
+            bright_set: -1,
+            bright_left: None,
         };
         let first_run = !app.data.dir.join("games.txt").exists();
         engine.load_list();
         engine.load_profiles();
         engine.load_recorders();
+        engine.load_brightness();
         // A reader of the log takes this line as "the app is up".
         let target = hdr::primary_gdi(&app.data);
         app.log.write(
@@ -431,6 +460,7 @@ impl Engine {
         engine.hotkey = tray::register_hotkey();
         engine.recover_resolution(); // a previous run was killed while a game had its resolution
         engine.recover_hdr(); // … or its HDR
+        engine.recover_brightness(); // … or its SDR brightness
         engine.rescan(); // games that were already running
         if !engine.profiled_running() {
             let outcome = "no profiled game is running: putting back what a previous run left";
@@ -487,6 +517,7 @@ impl Engine {
                 self.load_list();
                 self.load_profiles();
                 self.load_recorders();
+                self.load_brightness();
                 self.forget_removed();
                 self.rescan();
                 self.reapply_profiles();
@@ -555,7 +586,7 @@ impl Engine {
             Command::SetSdrWhileRecording(on) => self.set_sdr_while_recording(on),
             Command::SetArea { exe, mode } => self.set_profile(&exe, mode),
             Command::SetStretch { exe, mode } => self.set_stretch(&exe, mode),
-            Command::SetBrightness { .. } => {}   // slice 7, brightness
+            Command::SetBrightness { exe, level } => self.set_brightness(&exe, level),
             Command::SetStartWithWindows(_) => {} // the join slice, with the Settings tab
             Command::InstallUpdate => {}          // the updater's
         }
@@ -856,6 +887,7 @@ impl Engine {
         }
         if hdr_back {
             let ours = self.in_our_mode();
+            self.restore_brightness();
             self.all_to_sdr(false);
             if ours {
                 self.keep_mode(); // a game with only a resolution may still be running
@@ -1190,6 +1222,9 @@ impl Engine {
         }
         for display in off {
             // Refused a few times already: left for the next settle. Refused now: HDR is still on, and still ours.
+            if self.tries.may(&format!("off|{}", display.key())) {
+                self.restore_brightness_on(&display);
+            }
             if to_sdr(self.app, &mut self.tries, &display, "no running game is on this screen", true) {
                 self.disown(&display);
                 changed = true;
@@ -1262,6 +1297,7 @@ impl Engine {
             self.stop_steam();
             self.revert_resolution();
             self.restore_stray_scaling();
+            self.restore_brightness();
             self.all_to_sdr(false);
             tray::notify(&format!(
                 "Paused: HDR and resolutions stay as they are until you resume ({HOTKEY_TEXT})."
@@ -1297,10 +1333,10 @@ impl Engine {
             &[kv("exe", exe), kv("hdrOwned", owned), kv("hdrRunning", hdr_running), then(outcome)],
         );
         match exe {
-            // With brightness: the SDR brightness goes back first. A competitive mode of this app's is kept, as at a
-            // settle.
+            // The SDR brightness goes back first. A competitive mode of this app's is kept, as at a settle.
             Some(exe) if owned > 0 => {
                 let ours = self.in_our_mode();
+                self.restore_brightness();
                 self.all_to_sdr(false);
                 if ours {
                     self.keep_mode();
@@ -1506,6 +1542,7 @@ impl Engine {
 
     /// Every change of state comes through here.
     fn update_tray(&mut self) {
+        self.sync_brightness();
         let displays = hdr::all(&self.app.data);
         let tip = tray::tooltip(VERSION, &self.status_text(&displays));
         tray::show(displays.iter().any(|d| d.on), &tip);
@@ -1591,9 +1628,9 @@ impl Engine {
             running: self.running.iter().any(|r| r.name == *exe),
             area: self.profiles.get(exe).copied(),
             stretch: self.stretch_of(exe),
+            brightness: self.brightness.get(exe).copied(),
             problem: self.notices.latest(exe).map(str::to_string),
             display: target_display(self.screens.get(exe).map(String::as_str), &primary, &connected).0,
-            ..Default::default()
         });
 
         Snapshot {
@@ -1627,10 +1664,11 @@ impl Engine {
                     .as_ref()
                     .and_then(name_of),
                 grace_left_ms: self.grace.map(left),
+                brightness: (self.bright_back >= 0 && self.bright_set >= 0).then(|| brightness::percent_of(self.bright_set)),
+                brightness_left: self.bright_left.is_some(),
                 active: self.active(),
                 scaling_stray: self.scaling_stray(),
                 recorder: self.recorder.as_deref().map(|exe| recording::shown_name(&self.recorders, exe)),
-                ..Default::default()
             },
             games: games.collect(),
             displays: displays
@@ -1648,6 +1686,7 @@ impl Engine {
                 .collect(),
             notice: self.notice.clone(),
             scanning: self.scanning.is_some(),
+            windows_sdr_level: self.windows_sdr_level(),
             ..Default::default()
         }
     }
@@ -1917,6 +1956,7 @@ mod runs {
             log: SwitchLog::new(dir.join("display.log")),
             owned: Mutex::default(),
             mode: Mutex::default(),
+            bright: Mutex::default(),
         }));
         let read = Cell::new(0);
         Rig { dir, app, read }
@@ -2921,10 +2961,6 @@ mod runs {
         for command in [
             Command::SetStartWithWindows(true),
             Command::InstallUpdate,
-            Command::SetBrightness {
-                exe: "cs2".to_string(),
-                level: Some(40),
-            },
             Command::SetArea {
                 exe: "cs2".to_string(),
                 mode: None,
@@ -2969,6 +3005,14 @@ mod runs {
         test_command(rig.app, 3, 0);
         let text = crate::testkit::text_of(&rig.dir.join("snapshot.txt"));
         assert!(text.contains("scanning: true,"), "{text}");
+        test_command(rig.app, 5, 45);
+        let text = crate::testkit::text_of(&rig.dir.join("brightness.txt"));
+        assert!(
+            text.ends_with("\r\ncs2.exe                             45    # Steam: Counter-Strike 2\r\n"),
+            "{text}"
+        );
+        test_command(rig.app, 5, -1);
+        assert!(!crate::testkit::text_of(&rig.dir.join("brightness.txt")).contains("cs2.exe"));
         with(Engine::exit);
         assert_eq!(vec![false], rig.hdr());
     }
@@ -5013,5 +5057,415 @@ mod runs {
 
     fn m(width: i32, height: i32, hz: i32) -> Mode {
         Mode { width, height, hz }
+    }
+
+    // ---- NVIDIA's scaling, on a made-up display with the setting (nvidia=) ----
+
+    /// The LG with NVIDIA's scaling set to Full screen, and other words of displays.fake's fourth field.
+    fn lg_nvidia(words: &str) -> String {
+        LG_MODES.replace("hdr primary|", &format!("hdr primary {words}|"))
+    }
+
+    /// What the made-up display's NVIDIA setting reads now (-1: none).
+    fn nvidia_now(rig: &Rig) -> i32 {
+        crate::nvidia::scaling(&rig.app.data, SCREEN_1)
+    }
+
+    const OURS_2: &str = "2368x1332@240(game=cs2,scalingBack=2)";
+    const TAKEN_2: &str = r"scaling-take display=\\.\DISPLAY1 before=full-screen(2) setAnswered=yes after=no-scaling(3) -> taken (No scaling until the game closes)";
+    const PUT_BACK_2: &str =
+        r"scaling-restore display=\\.\DISPLAY1 before=no-scaling(3) after=full-screen(2) -> put back to full-screen(2)";
+
+    #[test]
+    fn nvidias_scaling_is_no_scaling_while_the_game_runs_and_the_users_afterwards() {
+        let (rig, mut e) = profiled(AREA, &[&lg_nvidia("nvidia=2")], &[(1, "explorer.exe", 900.0, None)]);
+        assert!(e.snapshot().displays[0].nvidia, "an NVIDIA display: the flyout offers the setting");
+        rig.lines();
+        run(&[(1, "explorer.exe", 900.0, None), (4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                ON_1,
+                TAKEN_2,
+                &APPLY_1.replace("scalingBack=-1", "scalingBack=2"),
+                &CENTRED_1.replace("nvidia=unreadable(-1)", "nvidia=no-scaling(3)"),
+                &format!(r"tracked pid=4120 exe=cs2 hdrSwitched=yes modeSwitched=yes ours={OURS_2} hdr=\\.\DISPLAY1:on:ours"),
+            ],
+            lines[2..7].to_vec(),
+            "HDR, then No scaling, then the mode"
+        );
+        assert_eq!(3, nvidia_now(&rig));
+        assert_eq!(
+            Some(STATE_1.replace("|-1|", "|2|")),
+            res_state(&rig),
+            "the setting to put back, for a crash"
+        );
+        let active = live(&e).active.unwrap();
+        assert!(
+            active.scaling_taken && !live(&e).scaling_stray,
+            "Live shows No scaling as this app's"
+        );
+
+        game_closes(&mut e, 4120);
+        assert_eq!(
+            vec![
+                format!("game-exit pid=4120 exe=cs2 running=0 hdrRunning=no profiledRunning=no ours={OURS_2}"),
+                format!("grace-start seconds=3 for=SDR ours={OURS_2} hdrOwned=1 running=0"),
+                "grace-fire afterSeconds=3".to_string(),
+                format!("settle hdrBack=yes modeBack=yes ours={OURS_2} running=0 hdrRunning=no profiledRunning=no strayScaling=-1"),
+                REVERT_1.replace("scalingBack=-1", "scalingBack=2"),
+                PUT_BACK_2.to_string(),
+                OFF_1.to_string(),
+            ],
+            rig.lines(),
+            "the mode, then the scaling, then HDR"
+        );
+        assert_eq!((2, None), (nvidia_now(&rig), res_state(&rig)));
+    }
+
+    #[test]
+    fn nvidias_scaling_refused_changed_or_unreadable_is_written_down_as_the_c_sharp_app_does() {
+        // The driver refuses: said, and nothing to put back.
+        let (rig, mut e) = profiled(AREA, &[&lg_nvidia("nvidia=2 refuse-nvidia")], &[]);
+        rig.lines();
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            r"scaling-take display=\\.\DISPLAY1 before=full-screen(2) setAnswered=no after=full-screen(2) -> FAILED (the driver refused No scaling) – a game in exclusive fullscreen is scaled as full-screen(2)",
+            lines[3]
+        );
+        assert_eq!(vec!["hdr-on", "scaling-take", "hint", "apply"], names(&lines[2..6]));
+        assert!(lines[5].contains(" scalingBack=-1 "), "{}", lines[5]);
+        let hint = "NVIDIA's scaling couldn't be set to No scaling: a game in exclusive fullscreen may fill the screen instead of staying in the middle. In NVIDIA Control Panel › Adjust desktop size and position, choose No scaling, or play in borderless mode.";
+        assert_eq!(vec![hint.to_string()], said());
+        assert_eq!(Some(hint), e.snapshot().games[0].problem.as_deref(), "and on the game's page");
+        game_closes(&mut e, 4120);
+        assert!(rig.lines().contains(&RESTORE_1.to_string()) && nvidia_now(&rig) == 2);
+
+        // Someone else changed it meanwhile: theirs is kept.
+        let (rig, mut e) = profiled(AREA, &[&lg_nvidia("nvidia=2")], &[(4120, "cs2.exe", 0.1, None)]);
+        edit_fake(&rig, "nvidia=3", "nvidia=7");
+        rig.lines();
+        game_closes(&mut e, 4120);
+        assert!(rig.lines().contains(&r"scaling-restore display=\\.\DISPLAY1 nvidia=balanced-no-scaling(7) back=full-screen(2) -> left alone (it reads as another setting than the No scaling this app set: changed elsewhere, that one is kept)".to_string()));
+        assert_eq!((7, None), (nvidia_now(&rig), res_state(&rig)));
+
+        // Unreadable when it is to go back: kept, in resolution.state too, and put back once it can be read again.
+        let (rig, mut e) = profiled(AREA, &[&lg_nvidia("nvidia=2")], &[(4120, "cs2.exe", 0.1, None)]);
+        edit_fake(&rig, " nvidia=3", "");
+        rig.lines();
+        game_closes(&mut e, 4120);
+        assert!(rig.lines().contains(&r"scaling-restore display=\\.\DISPLAY1 nvidia=unreadable(-1) back=full-screen(2) current=2560x1440@240 saved=2560x1440@240 -> deferred (the setting can't be read right now, which doesn't mean it was changed): full-screen(2) is kept and tried again at the next display change or grace period".to_string()));
+        assert_eq!(Some(r"\\.\DISPLAY1|0|0|0|2|0|0|\\?\DISPLAY#LG#1".to_string()), res_state(&rig));
+        assert!(live(&e).scaling_stray, "Live: a No scaling still to put back");
+        edit_fake(&rig, "hdr primary|", "hdr primary nvidia=3|");
+        e.posted(tray::DISPLAY_CHANGED, 32);
+        e.on_timer(MODE_CHECK);
+        let lines = rig.lines();
+        assert!(lines.contains(&PUT_BACK_2.to_string()), "{lines:#?}");
+        assert_eq!((2, None, false), (nvidia_now(&rig), res_state(&rig), live(&e).scaling_stray));
+    }
+
+    #[test]
+    fn a_scaling_setting_left_by_a_killed_run_is_put_back_at_the_next_start() {
+        // Killed after the mode was gone: a scaling-only record.
+        let rig = setup(&[CS2], &[&lg_nvidia("nvidia=3")]);
+        fs::write(rig.dir.join("resolution.state"), r"\\.\DISPLAY1|0|0|0|2|0|0|\\?\DISPLAY#LG#1").unwrap();
+        run(&[]);
+        let _e = Engine::start(rig.app);
+        assert_eq!(
+            vec![
+                r"recover-mode display=\\.\DISPLAY1 stateMode=- current=2560x1440@240 scalingBack=2 -> a scaling-only record: its NVIDIA scaling is still to put back".to_string(),
+                "startup-revert ours=- strayScaling=2 -> no profiled game is running: putting back what a previous run left".to_string(),
+                NO_MODE.to_string(),
+                r"scaling-stray display=\\.\DISPLAY1 back=full-screen(2) -> putting back a scaling setting left from earlier".to_string(),
+                PUT_BACK_2.to_string(),
+            ],
+            rig.lines()[1..6].to_vec()
+        );
+        assert_eq!((2, None), (nvidia_now(&rig), res_state(&rig)));
+
+        // Killed mid-game: the mode and the scaling both go back.
+        let rig = setup(
+            &[CS2],
+            &[&lg_nvidia("nvidia=3").replace("panel=", "current=2368x1332@240 saved=2560x1440@240 panel=")],
+        );
+        fs::write(rig.dir.join("resolution.state"), STATE_1.replace("|-1|", "|2|")).unwrap();
+        run(&[]);
+        let _e = Engine::start(rig.app);
+        let lines = rig.lines();
+        assert_eq!(
+            vec!["start", "recover-mode", "startup-revert", "revert", "scaling-restore", "scan-rate"],
+            names(&lines)
+        );
+        assert_eq!(PUT_BACK_2, lines[4]);
+        assert_eq!(
+            (2, Some(NATIVE), None),
+            (nvidia_now(&rig), desktop(&rig, SCREEN_1), res_state(&rig))
+        );
+    }
+
+    // ---- SDR brightness, on a made-up display with a level (sdr=) ----
+
+    /// The LG at Windows' level 20 (2000, 160 nits).
+    const LG_SDR: &str = r"\\.\DISPLAY1|\\?\DISPLAY#LG#1|LG 27GR95QE|hdr primary sdr=2000";
+    const DELL_SDR: &str = r"\\.\DISPLAY2|\\?\DISPLAY#DEL#2|Dell U2723QE|hdr sdr=2500";
+    const BRIGHT_STATE: &str = r"\\?\DISPLAY#LG#1|2000|3000";
+
+    /// An engine with brightness.txt as given, cs2 listed, and these programs running at the start.
+    fn lit(levels: &str, displays: &[&str], programs: &[(u32, &'static str, f64, Option<&'static str>)]) -> (Rig, Engine) {
+        let rig = setup(&[CS2], displays);
+        fs::write(rig.dir.join("brightness.txt"), levels).unwrap();
+        run(programs);
+        let engine = Engine::start(rig.app);
+        (rig, engine)
+    }
+
+    /// Each made-up display's SDR white level now.
+    fn sdr(rig: &Rig) -> Vec<i32> {
+        hdr::all(&rig.app.data).iter().map(|d| hdr::sdr_white(&rig.app.data, d)).collect()
+    }
+
+    fn bright_state(rig: &Rig) -> Option<String> {
+        fs::read_to_string(rig.dir.join("brightness.state")).ok()
+    }
+
+    /// cs2 with its own level 40, running since the start with HDR on.
+    fn lit_game() -> (Rig, Engine) {
+        let (rig, e) = lit("cs2.exe 40\r\n", &[LG_SDR], &[(4120, "cs2.exe", 0.1, None)]);
+        assert_eq!((vec![3000], Some(BRIGHT_STATE.to_string())), (sdr(&rig), bright_state(&rig)));
+        rig.lines();
+        (rig, e)
+    }
+
+    #[test]
+    fn a_game_with_its_own_level_gets_it_with_hdr_and_the_one_from_before_when_it_closes() {
+        let (rig, mut e) = lit("cs2.exe 40\r\n", &[LG_SDR], &[(1, "explorer.exe", 900.0, None)]);
+        let shown = e.snapshot();
+        assert_eq!(
+            (Some(40), Some(20), None),
+            (shown.games[0].brightness, shown.windows_sdr_level, shown.live.brightness)
+        );
+        rig.lines();
+
+        run(&[(1, "explorer.exe", 900.0, None), (4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec!["scan-detected", "launch", "hdr-on", "tracked", "grace-skip", "scan-rate"],
+            names(&rig.lines()),
+            "no lines of its own, as in the C# app"
+        );
+        assert_eq!(vec![3000], sdr(&rig), "40 is 3000, 240 nits");
+        assert_eq!(
+            Some(BRIGHT_STATE.to_string()),
+            bright_state(&rig),
+            "the display's id, the level before, the level set"
+        );
+        assert_eq!(Some((r"\\?\DISPLAY#LG#1".to_string(), 2000, 3000)), *rig.app.bright.lock().unwrap());
+        let shown = e.snapshot();
+        assert_eq!(
+            (Some(40), false, Some(20)),
+            (shown.live.brightness, shown.live.brightness_left, shown.windows_sdr_level),
+            "Live: the game's level; Windows' own is the one from before"
+        );
+
+        // It closes: the level goes back at once (the C#'s UpdateTray after the exit), HDR after the wait.
+        run(&[(1, "explorer.exe", 900.0, None)]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!((vec![2000], None, vec![true]), (sdr(&rig), bright_state(&rig), rig.hdr()));
+        assert!(rig.app.bright.lock().unwrap().is_none() && live(&e).brightness.is_none());
+        e.on_timer(GRACE);
+        assert_eq!((vec![2000], vec![false]), (sdr(&rig), rig.hdr()));
+
+        // A level the display can't read: nothing is set or written.
+        let (rig, _e) = lit("cs2.exe 40\r\n", &[LG], &[(4120, "cs2.exe", 0.1, None)]);
+        assert_eq!((vec![-1], None, vec![true]), (sdr(&rig), bright_state(&rig), rig.hdr()));
+    }
+
+    #[test]
+    fn the_user_moving_the_slider_mid_game_takes_it_over() {
+        let (rig, mut e) = lit_game();
+        // Back at the level from before is not the user's: the game's again with the next change of state.
+        edit_fake(&rig, "sdr=3000", "sdr=2000");
+        e.update_tray();
+        assert_eq!((vec![3000], Some(BRIGHT_STATE.to_string())), (sdr(&rig), bright_state(&rig)));
+
+        edit_fake(&rig, "sdr=3000", "sdr=3500");
+        e.update_tray();
+        assert_eq!((vec![3500], None), (sdr(&rig), bright_state(&rig)), "left as the user set it");
+        assert_eq!((None, true), (live(&e).brightness, live(&e).brightness_left));
+        assert!(rig.app.bright.lock().unwrap().is_none(), "nothing for a dying thread to put back");
+        e.update_tray();
+        assert_eq!(vec![3500], sdr(&rig), "and not set again during the game");
+
+        game_closes(&mut e, 4120);
+        assert_eq!((vec![3500], false), (sdr(&rig), live(&e).brightness_left), "nor put back after it");
+    }
+
+    #[test]
+    fn a_level_from_the_flyout_or_the_file_is_saved_and_applied_at_once() {
+        let (rig, mut e) = lit("", &[LG_SDR], &[(4120, "cs2.exe", 0.1, None)]);
+        let file = rig.dir.join("brightness.txt");
+        let header = brightness::HEADER.join("\r\n");
+        // An empty file stays as it is until a level is set; a missing one is written with its header.
+        assert_eq!("", crate::testkit::text_of(&file));
+        let (blank, _e2) = lit("", &[LG_SDR], &[]);
+        fs::remove_file(blank.dir.join("brightness.txt")).unwrap();
+        let _e2 = Engine::start(blank.app);
+        assert_eq!(
+            format!("\u{feff}{header}\r\n"),
+            crate::testkit::text_of(&blank.dir.join("brightness.txt"))
+        );
+
+        e.send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: Some(60),
+        });
+        assert_eq!(
+            "\u{feff}cs2.exe                             60    # Steam: Counter-Strike 2\r\n",
+            crate::testkit::text_of(&file),
+            "the C# app's line: the exe padded to 35, the level, the note from games.txt"
+        );
+        assert_eq!(
+            (vec![4000], Some(r"\\?\DISPLAY#LG#1|2000|4000".to_string())),
+            (sdr(&rig), bright_state(&rig))
+        );
+        assert_eq!(Some(60), e.snapshot().games[0].brightness);
+
+        e.send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: Some(250),
+        });
+        assert_eq!(vec![6000], sdr(&rig), "at most 100");
+        e.send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: None,
+        });
+        assert_eq!(
+            ("\u{feff}".to_string(), vec![2000], None),
+            (crate::testkit::text_of(&file), sdr(&rig), bright_state(&rig))
+        );
+
+        // An edit of the file applies once it has been read again, as the C# app's does.
+        fs::write(&file, "# mine\r\nCS2.exe 70 %\r\n").unwrap();
+        e.posted(tray::FILES_CHANGED, 0);
+        e.on_timer(RELOAD);
+        assert_eq!((vec![4500], Some(70)), (sdr(&rig), live(&e).brightness));
+        e.send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: Some(70),
+        });
+        assert_eq!(
+            "\u{feff}# mine\r\nCS2.exe 70 %\r\n",
+            crate::testkit::text_of(&file),
+            "unchanged: kept as written"
+        );
+    }
+
+    #[test]
+    fn a_level_left_by_a_killed_run_is_put_back_or_taken_over() {
+        // No game runs: the level from before, at once.
+        let rig = setup(&[CS2], &[&LG_SDR.replace("2000", "3000")]);
+        fs::write(rig.dir.join("brightness.txt"), "cs2.exe 40\r\n").unwrap();
+        fs::write(rig.dir.join("brightness.state"), BRIGHT_STATE).unwrap();
+        run(&[]);
+        let _e = Engine::start(rig.app);
+        assert_eq!((vec![2000], None), (sdr(&rig), bright_state(&rig)));
+        assert_eq!(
+            vec!["start", "startup-revert", "revert", "scan-rate"],
+            names(&rig.lines()),
+            "nothing to say"
+        );
+
+        // The game still runs, with the HDR the killed run switched on: put back, then the game's again.
+        let rig = setup(&[CS2], &[&LG_SDR.replace("primary sdr=2000", "on primary sdr=3000")]);
+        fs::write(rig.dir.join("brightness.txt"), "cs2.exe 40\r\n").unwrap();
+        fs::write(rig.dir.join("hdr.state"), "\\\\?\\DISPLAY#LG#1\r\n").unwrap();
+        fs::write(rig.dir.join("brightness.state"), BRIGHT_STATE).unwrap();
+        run(&[(4120, "cs2.exe", 30.0, None)]);
+        let _e = Engine::start(rig.app);
+        assert_eq!((vec![3000], Some(BRIGHT_STATE.to_string())), (sdr(&rig), bright_state(&rig)));
+
+        // The user changed it since, or the display is gone: nothing to put back. An older version's key finds its
+        // display in the same boot. A file that isn't one never stops the app.
+        // (brightness.state, the display's level now, its level after the start)
+        let cases: [(&[u8], i32, i32); 7] = [
+            (b"\\\\?\\DISPLAY#LG#1|2000|3000", 3300, 3300),
+            (b"\\\\?\\DISPLAY#GONE#9|2000|3000", 3000, 3000),
+            (b"0:0:1|2000|3000", 3000, 2000),
+            (b"", 3000, 3000),
+            (b"garbage", 3000, 3000),
+            (b"\\\\?\\DISPLAY#LG#1|-1|3000", 3000, 3000),
+            (b"\xff\xfe|2000|\x01", 3000, 3000),
+        ];
+        for (n, (bytes, now, after)) in cases.into_iter().enumerate() {
+            let rig = setup(&[CS2], &[&LG_SDR.replace("2000", &now.to_string())]);
+            fs::write(rig.dir.join("brightness.state"), bytes).unwrap();
+            run(&[]);
+            let _e = Engine::start(rig.app);
+            assert_eq!((vec![after], None), (sdr(&rig), bright_state(&rig)), "case {n}");
+            assert_eq!(
+                vec!["start", "startup-revert", "revert", "scan-rate"],
+                names(&rig.lines()),
+                "case {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_the_recording_hold_exit_and_a_dying_thread_put_the_level_back() {
+        // Pause: back at once; resume: the game's again.
+        let (rig, mut e) = lit_game();
+        e.send(Command::SetPaused(true));
+        assert_eq!((vec![2000], None, vec![false]), (sdr(&rig), bright_state(&rig), rig.hdr()));
+        e.send(Command::SetPaused(false));
+        assert_eq!((vec![3000], vec![true]), (sdr(&rig), rig.hdr()));
+
+        // Exit: back.
+        e.exit();
+        assert_eq!((vec![2000], None), (sdr(&rig), bright_state(&rig)));
+
+        // A dying thread puts it back without the engine, before HDR.
+        let (rig, e) = lit_game();
+        let app = rig.app;
+        std::thread::spawn(move || put_back(app)).join().unwrap();
+        assert_eq!((vec![2000], None, vec![false]), (sdr(&rig), bright_state(&rig), rig.hdr()));
+        drop(e);
+
+        // A recorder holds HDR off: the level goes back first; when it closes, HDR and the level come back.
+        let rig = setup(&[CS2], &[LG_SDR]);
+        fs::write(rig.dir.join("brightness.txt"), "cs2.exe 40\r\n").unwrap();
+        rig.app.data.write_int("SdrWhileRecording", 1);
+        run(&[GAME]);
+        let mut e = Engine::start(rig.app);
+        assert_eq!(vec![3000], sdr(&rig));
+        run(&[GAME, OBS]);
+        e.on_timer(SCAN);
+        assert_eq!((vec![2000], None, vec![false]), (sdr(&rig), bright_state(&rig), rig.hdr()));
+        assert!(live(&e).brightness.is_none(), "Live: Windows' level while held");
+        run(&[GAME]);
+        e.on_timer(SCAN);
+        assert_eq!((vec![3000], vec![true]), (sdr(&rig), rig.hdr()));
+
+        // HDR that was on before the game: the level is set all the same, and goes back when the game closes.
+        let (rig, mut e) = lit("cs2.exe 40\r\n", &[&LG_SDR.replace("hdr primary", "hdr on primary")], &[GAME]);
+        assert_eq!((vec![3000], 0), (sdr(&rig), e.owned.len()));
+        game_closes(&mut e, 4120);
+        assert_eq!((vec![2000], vec![true]), (sdr(&rig), rig.hdr()), "the level back, HDR left on");
+    }
+
+    #[test]
+    fn the_level_follows_the_game_to_another_screen() {
+        let (rig, mut e) = lit("cs2.exe 40\r\n", &[LG_SDR, DELL_SDR], &[GAME]);
+        assert_eq!(vec![3000, 2500], sdr(&rig));
+        run(&[(4120, "cs2.exe", 3.0, Some(D2))]);
+        e.last_chores = -1;
+        e.on_timer(SCAN);
+        assert_eq!((vec![false, true], vec![2000, 3000]), (rig.hdr(), sdr(&rig)));
+        assert_eq!(Some(r"\\?\DISPLAY#DEL#2|2500|3000".to_string()), bright_state(&rig));
+        game_closes(&mut e, 4120);
+        assert_eq!((vec![2000, 2500], None), (sdr(&rig), bright_state(&rig)));
     }
 }

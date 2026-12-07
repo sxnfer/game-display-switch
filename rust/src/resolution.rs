@@ -479,7 +479,7 @@ pub fn format_mode_state(m: &ModeState) -> String {
 }
 
 /// A number as .NET's int.TryParse reads one: spaces (tab to carriage return, and the space) around it, a sign.
-fn net_int(s: &str) -> Option<i32> {
+pub(crate) fn net_int(s: &str) -> Option<i32> {
     s.trim_matches(|c| matches!(c, '\t'..='\r' | ' ')).parse().ok()
 }
 
@@ -1801,7 +1801,7 @@ mod win {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
 
     use super::*;
@@ -3159,7 +3159,7 @@ mod tests {
         "hades",
     ];
 
-    fn game(g: &mut Gen) -> String {
+    pub(crate) fn game(g: &mut Gen) -> String {
         if g.one_in(4) {
             format!("g{}", g.text(&format!("{LOWER}{DIGITS}"), 0, 7))
         } else {
@@ -3168,7 +3168,7 @@ mod tests {
     }
 
     /// A game's exe as someone might type it: any case, with or without .exe, perhaps in quotes.
-    fn spelled(g: &mut Gen, name: &str) -> String {
+    pub(crate) fn spelled(g: &mut Gen, name: &str) -> String {
         let cased: String = name.chars().map(|c| if g.one_in(3) { c.to_ascii_uppercase() } else { c }).collect();
         let s = cased + g.pick(&[".exe", ".exe", ".EXE", ".Exe", ""]);
         if g.one_in(5) {
@@ -3178,7 +3178,7 @@ mod tests {
         }
     }
 
-    fn note(g: &mut Gen) -> String {
+    pub(crate) fn note(g: &mut Gen) -> String {
         if g.one_in(3) {
             let at = g.pick(&[" # ", "#", "   # ", "\t# "]);
             at.to_string() + &g.text(&format!("{WORD}  #"), 0, 14)
@@ -3219,7 +3219,7 @@ mod tests {
     }
 
     /// A line that is no game's line: a note, a blank, a typo, something the user keeps there.
-    fn other_line(g: &mut Gen, name: &str) -> String {
+    pub(crate) fn other_line(g: &mut Gen, name: &str) -> String {
         let (a, b) = (g.text(&format!("{WORD}  "), 0, 20), g.text(&format!("{WORD}  .-"), 0, 20));
         g.pick(&[
             String::new(),
@@ -3243,7 +3243,7 @@ mod tests {
     }
 
     /// The name shown for a game: its own for most, something else for some (as with a note in games.txt).
-    fn label(name: &str) -> String {
+    pub(crate) fn label(name: &str) -> String {
         if name.len().is_multiple_of(3) {
             format!("The {name} game")
         } else {
