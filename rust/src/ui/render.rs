@@ -70,8 +70,10 @@ pub fn dress(snap: &mut Snapshot, args: &[String]) {
 }
 
 /// The layout as numbers, one line per item: key, x, y, width, height (where it is on the panel), role, what it
-/// is called, and `in`, or `out` for a list row scrolled wholly out of the list (a click there doesn't reach it).
+/// is called, `in`, or `out` for a list row scrolled wholly out of the list (a click there doesn't reach it), and
+/// the item's MSAA child id (`-`: not told to a screen reader). Child ids count the told items in line order.
 pub fn dump(layout: &Layout) -> String {
+    let mut told = 0;
     let line = |it: &super::layout::Item| {
         let r = layout.on_screen(it);
         let c = layout.list_clip;
@@ -91,7 +93,16 @@ pub fn dump(layout: &Layout) -> String {
             it.key.as_deref().unwrap_or(""),
             it.name.as_deref().or(it.tip.as_deref()).unwrap_or(""),
         );
-        format!("{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\t{place}\r\n", r.x, r.y, r.width, r.height)
+        let child = if it.accessible() {
+            told += 1;
+            told.to_string()
+        } else {
+            "-".to_string()
+        };
+        format!(
+            "{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\t{place}\t{child}\r\n",
+            r.x, r.y, r.width, r.height
+        )
     };
     layout.items.iter().map(line).collect()
 }

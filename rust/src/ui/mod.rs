@@ -4,6 +4,8 @@
 //! (`window.rs`) call Windows. The engine uses it through the contract's four calls: `start`, `toggle`, `sync`,
 //! `stop` (rust/CONTRACT.md).
 
+#[cfg(windows)]
+mod access;
 pub mod colour;
 pub mod flyout;
 pub mod games;
