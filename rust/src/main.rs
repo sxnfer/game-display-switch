@@ -2,14 +2,16 @@
 //! and goes back to SDR a few seconds after it closes. This is the Rust rewrite, so far its core: one copy at a
 //! time, the data folder, games.txt, the two logs, the tray icon, the switch itself (engine.rs), Steam's Play
 //! (steam.rs), the game scan (discover.rs), the recording hold (recording.rs), the competitive resolution
-//! (resolution.rs, engine/modes.rs) with NVIDIA's scaling (nvidia.rs), and the SDR brightness per game
-//! (brightness.rs, engine/bright.rs). The flyout is still to be joined on.
+//! (resolution.rs, engine/modes.rs) with NVIDIA's scaling (nvidia.rs), the SDR brightness per game
+//! (brightness.rs, engine/bright.rs), the flyout the tray icon opens (ui/), and the updates (updater.rs,
+//! engine/update.rs). rust/README.md has the map.
 //!
-//! Plain logic (parsing, log lines, the icon's pixels) builds on every platform so its checks run anywhere;
-//! everything that calls Windows is behind `cfg(windows)`.
+//! Plain logic (parsing, log lines, the icon's pixels, the flyout's layout) builds on every platform so its checks
+//! run anywhere; everything that calls Windows is behind `cfg(windows)`.
 
 #![windows_subsystem = "windows"]
-// Elsewhere than Windows only the checks are built: `main` does nothing there, so the plain logic has no caller.
+// Elsewhere than Windows only the checks are built: `main` does nothing there, so the plain logic has no caller
+// outside them, and every item would be reported unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod brightness;
@@ -45,6 +47,8 @@ use switchlog::then;
 
 /// The app's version, "1.2.3": the release's tag, or 0.0.0 for a build without one (see build.rs).
 pub const VERSION: &str = env!("HDRSWITCH_VERSION");
+/// The app's name, as the tray, the notifications and screen readers give it.
+pub const NAME: &str = "Display Switch";
 
 /// What every part of the app shares: where its files are, the two logs, and what must be put back on any way out.
 pub struct App {
@@ -129,31 +133,46 @@ pub fn last_chance() {
     engine::put_back(app);
     #[cfg(windows)]
     tray::remove_icon();
+    // Last, after the displays: on the UI thread the flyout's window goes (a screen reader is then told it is gone);
+    // on any other thread there is no window of its own to destroy, and the process ending takes it away.
+    ui::stop();
 }
-
-// ---- the flyout's two doors, until the flyout is joined on ----
-
-/// A left click on the tray icon: where the C# app calls flyout.Toggle().
-pub fn flyout_toggle() {}
-
-/// The app's state changed: where the C# app calls flyout.Sync(). Never called from inside the engine's own work,
-/// so the flyout can ask for a snapshot here.
-pub fn flyout_sync() {}
 
 // ---- start and exit ----
 
 #[cfg(not(windows))]
 fn main() {}
 
-#[cfg(not(windows))]
-pub fn exit() {}
+/// Exit, by the flyout, WM_CLOSE or the end of the Windows session: what the C# `ExitThreadCore` does, in its
+/// order. The engine writes the exit line and puts everything back (if it is in the middle of something, what it
+/// switched goes back without it); then the flyout's window goes, then the icon; then the lock is let go of so the
+/// next copy can start, and the message loop ends. On the UI thread, which owns the lock; once only.
+pub fn exit() {
+    thread_local!(static EXITING: Cell<bool> = const { Cell::new(false) });
+    if EXITING.replace(true) {
+        return;
+    }
+    if engine::with(engine::Engine::exit).is_none() {
+        if let Some(app) = APP.get() {
+            engine::put_back(app);
+        }
+    }
+    ui::stop();
+    tray::remove_icon();
+    // SAFETY: the handle is the lock `main` took on this thread; PostQuitMessage only ends this thread's loop.
+    #[cfg(windows)]
+    unsafe {
+        let _ = ReleaseMutex(HANDLE(ONLY_COPY.load(Relaxed)));
+        PostQuitMessage(0);
+    }
+}
 
 #[cfg(windows)]
 use {
     std::ffi::c_void,
     std::ptr::null_mut,
     std::sync::atomic::AtomicPtr,
-    windows::core::w,
+    windows::core::{w, HSTRING},
     windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
     windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, PostQuitMessage, MB_OK},
@@ -181,10 +200,11 @@ fn bench_scan(file: &std::ffi::OsStr) -> i32 {
 #[cfg(windows)]
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(at) = args.iter().position(|a| a == "--bench-scan") {
+    let data = data::locate(std::env::var_os("HDRSWITCH_DATA"));
+    // A test facility, as --flyout-sample: only in a test run.
+    if let Some(at) = args.iter().position(|a| a == "--bench-scan").filter(|_| data.test) {
         std::process::exit(args.get(at + 1).map_or(2, |file| bench_scan(file)));
     }
-    let data = data::locate(std::env::var_os("HDRSWITCH_DATA"));
     let (guard, log) = (
         guard::Guard::new(data.dir.join("error.log")),
         switchlog::SwitchLog::new(data.dir.join("display.log")),
@@ -206,19 +226,22 @@ fn main() {
         std::process::exit(ui::render(&args));
     }
     // Only the flyout, over made-up state, for tests that click it (ui/window.rs). No lock, no icon, no engine.
-    if args.iter().any(|a| a == "--flyout-sample") {
+    // A test facility: without HDRSWITCH_DATA it does nothing, and the app starts as usual.
+    if app.data.test && args.iter().any(|a| a == "--flyout-sample") {
         std::process::exit(ui::flyout_sample(&args));
     }
 
     // --updated: started by the old version during an update. Wait for it to exit instead of giving up.
-    let patience = if args.iter().any(|a| a == "--updated") { 15000 } else { 0 };
+    let updated = args.iter().any(|a| a == "--updated");
+    let patience = if updated { 15000 } else { 0 };
     // SAFETY: a constant name and no security attributes; the handle is kept for the life of the process.
     let only_copy = unsafe { CreateMutexW(None, false, w!(r"Local\HdrSwitch.SingleInstance")) }.expect("the single-instance lock");
     // SAFETY: the handle was made just above. A lock its last owner died holding (abandoned) is ours all the same.
     let mine = matches!(unsafe { WaitForSingleObject(only_copy, patience) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
     if !mine {
-        // SAFETY: constant strings, no owner window.
-        unsafe { MessageBoxW(None, w!("Display Switch is already running."), w!("Display Switch"), MB_OK) };
+        let (text, title) = (HSTRING::from(format!("{NAME} is already running.")), HSTRING::from(NAME));
+        // SAFETY: strings that outlive the call, no owner window.
+        unsafe { MessageBoxW(None, &text, &title, MB_OK) };
         return;
     }
     ONLY_COPY.store(only_copy.0, Relaxed);
@@ -227,30 +250,22 @@ fn main() {
         app.guard
             .error(&format!("Couldn't create {}", app.data.dir.display()), &e.to_string());
     }
+    // What an update left behind: the previous exe can only go once it has exited.
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
+        updater::clean_up(dir);
+    }
     tray::create();
     engine::start(app);
+    ui::start(engine::host());
+    if updated {
+        tray::notify(&format!("Updated to {VERSION}."));
+    }
+    // --open: the flyout shows half a second after the start (development, screenshots).
+    if args.iter().any(|a| a == "--open") {
+        tray::set_timer(tray::OPEN, tray::OPEN_MS);
+    }
     tray::run();
-}
-
-/// Exit, by the menu, WM_CLOSE or the end of the Windows session: put everything back, take the icon away, let
-/// the next copy start. On the UI thread, which owns the lock; once only.
-#[cfg(windows)]
-pub fn exit() {
-    static EXITING: AtomicBool = AtomicBool::new(false);
-    if EXITING.swap(true, Relaxed) {
-        return;
-    }
-    // The engine writes the exit line and puts everything back. If it is in the middle of something (this exit came
-    // from inside it), what it switched goes back without it.
-    if engine::with(engine::Engine::exit).is_none() {
-        engine::put_back(app());
-    }
-    tray::remove_icon();
-    // SAFETY: the handle is the lock `main` took on this thread; PostQuitMessage only ends this thread's loop.
-    unsafe {
-        let _ = ReleaseMutex(HANDLE(ONLY_COPY.load(Relaxed)));
-        PostQuitMessage(0);
-    }
+    ui::stop(); // already gone after an exit; not after a WM_QUIT from elsewhere
 }
 
 #[cfg(test)]

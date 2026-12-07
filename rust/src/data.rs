@@ -8,7 +8,6 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// The key under HKEY_CURRENT_USER that holds the startup entries.
-#[allow(dead_code)] // until Start with Windows is ported
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub struct Data {
@@ -21,7 +20,6 @@ pub struct Data {
     /// The key under HKEY_CURRENT_USER with the app's settings.
     pub settings_key: &'static str,
     /// The app's value under RUN_KEY.
-    #[allow(dead_code)] // until Start with Windows is ported
     pub run_value: &'static str,
     /// Steam's key under HKEY_CURRENT_USER: its SteamPath value, and under Apps\[id] each game's Running value.
     pub steam_key: &'static str,
@@ -111,7 +109,27 @@ impl Data {
     }
 
     pub fn write_screen(&self, game: &str, screen: &str) {
-        registry::write_text(&format!(r"{}\Screens", self.settings_key), game, screen);
+        // A failure costs only a remembered screen.
+        let _ = registry::write_text(&format!(r"{}\Screens", self.settings_key), game, screen);
+    }
+
+    /// Start with Windows is on: the Run key has the app's value (`IsStartup`).
+    // Why: the C# app takes any value of that name; one that isn't text is read here as none, which no copy of the
+    // app ever writes.
+    pub fn starts_with_windows(&self) -> bool {
+        registry::read_text(Hive::User, RUN_KEY, self.run_value).is_some()
+    }
+
+    /// Start with Windows on (the exe's path in quotes, as the C# app writes it) or off. Err: Windows refused (a
+    /// policy, security software), and the Run key is as it was.
+    pub fn set_start_with_windows(&self, on: bool, exe: &std::path::Path) -> Result<(), String> {
+        let done = if on {
+            registry::write_text(RUN_KEY, self.run_value, &format!("\"{}\"", exe.display()))
+        } else {
+            registry::delete_value(RUN_KEY, self.run_value)
+        };
+        done.then_some(())
+            .ok_or_else(|| format!(r"HKEY_CURRENT_USER\{RUN_KEY} can't be changed"))
     }
 }
 
@@ -130,9 +148,9 @@ pub enum Hive {
 pub mod registry {
     use super::Hive;
     use windows::core::{HSTRING, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
     };
@@ -286,12 +304,22 @@ pub mod registry {
         texts
     }
 
-    pub fn write_text(path: &str, name: &str, text: &str) {
-        let Some(key) = create(path) else { return };
+    /// False if Windows wouldn't store it.
+    pub fn write_text(path: &str, name: &str, text: &str) -> bool {
+        let Some(key) = create(path) else { return false };
         let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-        // SAFETY: the name and the bytes (UTF-16 with its closing NUL) live for the call. A failure costs only a
-        // remembered screen.
-        let _ = unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, REG_SZ, Some(&bytes)) };
+        // SAFETY: the name and the bytes (UTF-16 with its closing NUL) live for the call.
+        unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, REG_SZ, Some(&bytes)) == ERROR_SUCCESS }
+    }
+
+    /// The value is gone: removed now, or it was never there. False if Windows wouldn't remove it.
+    // Why: as .NET's CreateSubKey and DeleteValue(name, false): the key is made if it is missing, and a value that
+    // isn't there is no error.
+    pub fn delete_value(path: &str, name: &str) -> bool {
+        let Some(key) = create(path) else { return false };
+        // SAFETY: the name lives for the call; the key is open for setting values.
+        let deleted = unsafe { RegDeleteValueW(key.0, &HSTRING::from(name)) };
+        deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND
     }
 }
 
@@ -361,8 +389,14 @@ pub mod registry {
         })
     }
 
-    pub fn write_text(path: &str, name: &str, text: &str) {
+    pub fn write_text(path: &str, name: &str, text: &str) -> bool {
         TEXTS.with_borrow_mut(|texts| texts.insert((path.to_string(), name.to_string()), text.to_string()));
+        true
+    }
+
+    pub fn delete_value(path: &str, name: &str) -> bool {
+        TEXTS.with_borrow_mut(|texts| texts.remove(&(path.to_string(), name.to_string())));
+        true
     }
 }
 

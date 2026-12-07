@@ -27,3 +27,10 @@ mod window;
 pub use render::render;
 #[cfg(windows)]
 pub use window::{flyout_sample, start, stop, sync, toggle};
+
+/// Elsewhere than Windows there is no window: the engine's checks call this as the app would, and nothing shows.
+#[cfg(not(windows))]
+pub fn sync() {}
+
+#[cfg(not(windows))]
+pub fn stop() {}

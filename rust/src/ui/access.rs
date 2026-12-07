@@ -36,9 +36,6 @@ pub const WM_ACCESS: u32 = WM_APP + 1;
 /// Sent to the window by a COM worker thread: run the waiting call (`run_waiting`).
 pub const WM_ACCESS_CALL: u32 = WM_APP + 2;
 
-/// The panel's name (the C# `PanelAccess.Name`).
-const NAME: &str = "Display Switch";
-
 thread_local! {
     /// The one object, made at the first `WM_GETOBJECT` and handed out again after (WinForms keeps its own too).
     static OBJECT: RefCell<Option<IAccessible>> = const { RefCell::new(None) };
@@ -247,8 +244,9 @@ impl IAccessible_Impl for Access_Impl {
         })
     }
 
+    // The panel's own name is the app's (the C# `PanelAccess.Name`).
     fn get_accName(&self, v: &VARIANT) -> Result<BSTR> {
-        self.guarded(|| Ok(text(self.child(v)?.map_or(Some(NAME.to_string()), |c| c.name).as_deref())))
+        self.guarded(|| Ok(text(self.child(v)?.map_or(Some(crate::NAME.to_string()), |c| c.name).as_deref())))
     }
 
     fn get_accValue(&self, v: &VARIANT) -> Result<BSTR> {

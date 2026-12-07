@@ -21,6 +21,10 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Colour {
     Colour { a: 255, r, g, b }
 }
 
+/// The tray icon's two colours (Theme.Amber, Theme.Grey): amber while HDR is on, grey in SDR.
+pub const AMBER: Colour = rgb(255, 170, 0);
+pub const GREY: Colour = rgb(142, 142, 147);
+
 /// 0xAARRGGBB.
 const fn argb(v: u32) -> Colour {
     Colour {
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn colour_mix() {
         // The tray icon's amber and grey (Theme.Amber, Theme.Grey), as the C# check mixes them.
-        let (amber, grey) = (rgb(255, 170, 0), rgb(142, 142, 147));
+        let (amber, grey) = (AMBER, GREY);
         assert_eq!(amber, mix(amber, grey, 0.0), "t = 0 is the first colour");
         assert_eq!(grey, mix(amber, grey, 1.0), "t = 1 is the second");
         assert_eq!(grey, mix(amber, grey, 1.08), "a spring's overshoot is clamped");

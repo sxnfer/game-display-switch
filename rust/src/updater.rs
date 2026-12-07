@@ -10,14 +10,14 @@
 //! Install: the running exe is renamed to HdrSwitch.old.exe (Windows allows that), the new one takes its name
 //! and is started with --updated; it waits for this copy to exit and removes the old file.
 //!
-//! The steps are plain functions that are handed the download, the signature check and the hash, so the checks
-//! run them anywhere with their own. The app has no switch that points it at another server or another key.
-#![allow(dead_code)] // until the join slice calls the updater
+//! The steps are plain functions that are handed the download, the signature check and the hash (`Net`), so the
+//! checks run them anywhere with their own. A normal run has no switch that points it at another server or another
+//! key; a test run (HDRSWITCH_DATA set) asks only the address on this PC that its update.url names.
 
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::contract::UpdateStep;
 use crate::guard::Guard;
@@ -282,8 +282,14 @@ pub struct Release {
     pub sig_url: String,
 }
 
-/// The release in GitHub's JSON if it is newer than current and has all three files, otherwise None.
-pub fn parse(text: &str, current: Version) -> Option<Release> {
+/// Where downloads are accepted from: this project's releases, under either of its names.
+pub fn github_downloads() -> Vec<String> {
+    DOWNLOAD_PREFIXES.map(String::from).to_vec()
+}
+
+/// The release in GitHub's JSON if it is newer than current and has all three files, each from one of the
+/// `downloads` addresses, otherwise None.
+pub fn parse_release(text: &str, current: Version, downloads: &[String]) -> Option<Release> {
     let Json::Object(data) = json(text)? else { return None };
     let Some(Json::Text(tag)) = field(&data, "tag_name") else {
         return None;
@@ -307,7 +313,7 @@ pub fn parse(text: &str, current: Version) -> Option<Release> {
                 .get(..prefix.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
         };
-        if !DOWNLOAD_PREFIXES.into_iter().any(ours) {
+        if !downloads.iter().any(|prefix| ours(prefix)) {
             continue;
         }
         match name {
@@ -384,8 +390,17 @@ pub fn problem(r: &Release, sums: &[u8], sig: &str, current: Version, verify: Ve
 /// The release to offer: newer than current, with all three files, and SHA256SUMS.txt (fetched with `get`,
 /// together with its signature) signed by the key and naming the tag's version. Otherwise None, and why goes to
 /// the log: a release that fails here would only fail again at "Verifying". Err: a file couldn't be fetched.
-pub fn offer(text: &str, current: Version, get: Get, verify: Verify, guard: &Guard) -> Result<Option<Release>, String> {
-    let Some(r) = parse(text, current) else { return Ok(None) };
+pub fn offer_release(
+    text: &str,
+    current: Version,
+    downloads: &[String],
+    get: Get,
+    verify: Verify,
+    guard: &Guard,
+) -> Result<Option<Release>, String> {
+    let Some(r) = parse_release(text, current, downloads) else {
+        return Ok(None);
+    };
     let sums = get(&r.sums_url, TEXT_LIMIT)?;
     let sig = ascii(&get(&r.sig_url, TEXT_LIMIT)?);
     match problem(&r, &sums, &sig, current, verify) {
@@ -565,12 +580,11 @@ pub fn start(exe: &Path, guard: &Guard) -> bool {
     }
 }
 
-/// Puts the checked exe in place of the running one and starts it with --updated. True: the new version is
-/// starting. False: it is in place but didn't start, and runs from the next start. Err: see `swap`.
-pub fn install(bytes: &[u8], guard: &Guard) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    swap(&exe, bytes, guard)?;
-    Ok(start(&exe, guard))
+/// Puts the checked exe in place of the running one (`exe`) and starts it with --updated (`Swap`). True: the new
+/// version is starting. False: it is in place but didn't start, and runs from the next start. Err: see `swap`.
+pub fn install(exe: &Path, bytes: &[u8], guard: &Guard) -> Result<bool, String> {
+    swap(exe, bytes, guard)?;
+    Ok(start(exe, guard))
 }
 
 /// Removes what an update left behind in the exe's folder (the previous exe can only go once it has exited).
@@ -797,26 +811,90 @@ pub fn verified_by_update_key(data: &[u8], sig: &str) -> bool {
 
 // ---- what the app calls, from a background thread ----
 
-/// The latest release if it is newer than this copy and its signed checksum file vouches for it; Ok(None) if
-/// there is none to offer (why goes to the log); Err if GitHub couldn't be asked (offline, rate-limited).
-#[cfg(windows)]
-pub fn latest(guard: &Guard) -> Result<Option<Release>, String> {
-    let ask = |repo: &str| https_get(&format!("https://api.github.com/repos/{repo}/releases/latest"), TEXT_LIMIT);
-    let answer = ask(REPO).or_else(|_| ask(OLD_REPO))?;
-    let text = String::from_utf8(answer).map_err(|_| "GitHub's answer is not text.".to_string())?;
-    offer(&text, current(), &https_get, &verified_by_update_key, guard)
+/// Where the updater asks, what it checks with, and what it replaces: the app's own, or a check's stand-ins.
+#[derive(Clone)]
+pub struct Net {
+    /// The addresses that answer with the latest release, asked in order until one answers.
+    pub latest: Vec<String>,
+    /// What a download's address must start with.
+    pub downloads: Vec<String>,
+    pub get: fn(&str, usize) -> Result<Vec<u8>, String>,
+    pub verify: fn(&[u8], &str) -> bool,
+    pub sha256: fn(&[u8]) -> String,
+    /// The version running, which a release must be newer than.
+    pub current: Version,
+    /// The exe the new version takes the place of.
+    pub exe: PathBuf,
 }
 
-/// Downloads the release and checks it all over again; see `download_with`.
+impl Net {
+    /// The latest release if it is newer than this copy and its signed checksum file vouches for it; Ok(None) if
+    /// there is none to offer (why goes to the log); Err if it couldn't be asked (offline, rate-limited).
+    // Why: the C# app asks under the old name only when the new one fails, whatever the failure.
+    pub fn latest(&self, guard: &Guard) -> Result<Option<Release>, String> {
+        let mut answer = Err("no address to ask".to_string());
+        for url in &self.latest {
+            answer = (self.get)(url, TEXT_LIMIT);
+            if answer.is_ok() {
+                break;
+            }
+        }
+        let text = String::from_utf8(answer?).map_err(|_| "GitHub's answer is not text.".to_string())?;
+        offer_release(&text, self.current, &self.downloads, &self.get, &self.verify, guard)
+    }
+
+    /// Downloads the release and checks it all over again; see `download_with`.
+    pub fn download(&self, r: &Release, step: &dyn Fn(UpdateStep)) -> Result<Vec<u8>, String> {
+        download_with(r, self.current, &self.get, &self.verify, &self.sha256, step)
+    }
+}
+
+/// What the app updates with. A normal run: GitHub, the built-in key, this exe. A test run: only the address on
+/// this PC that update.url in the data folder names (`http://127.0.0.1:port/`, which answers `releases/latest` and
+/// serves the downloads), still with the built-in key; without that file, nothing at all. None elsewhere than
+/// Windows, which has no WinHTTP or CNG.
 #[cfg(windows)]
-pub fn download(r: &Release, step: &dyn Fn(UpdateStep)) -> Result<Vec<u8>, String> {
-    download_with(r, current(), &https_get, &verified_by_update_key, &sha256_hex, step)
+pub fn net_for(data: &crate::data::Data) -> Option<Net> {
+    let (latest, downloads) = if data.test {
+        let base = fs::read_to_string(data.dir.join("update.url")).ok()?;
+        let base = base.trim().trim_end_matches('/');
+        if !base.starts_with("http://127.0.0.1:") {
+            return None;
+        }
+        (vec![format!("{base}/releases/latest")], vec![format!("{base}/")])
+    } else {
+        let ask = |repo: &str| format!("https://api.github.com/repos/{repo}/releases/latest");
+        (vec![ask(REPO), ask(OLD_REPO)], github_downloads())
+    };
+    Some(Net {
+        latest,
+        downloads,
+        get: https_get,
+        verify: verified_by_update_key,
+        sha256: sha256_hex,
+        current: current(),
+        exe: std::env::current_exe().ok()?,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn net_for(_data: &crate::data::Data) -> Option<Net> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prop::{self, Gen};
+
+    /// The release in the JSON, with downloads from GitHub only.
+    fn parse(text: &str, current: Version) -> Option<Release> {
+        parse_release(text, current, &github_downloads())
+    }
+
+    fn offer(text: &str, current: Version, get: Get, verify: Verify, guard: &Guard) -> Result<Option<Release>, String> {
+        offer_release(text, current, &github_downloads(), get, verify, guard)
+    }
     use crate::testkit::{text_of, TempDir};
     use std::cell::RefCell;
 

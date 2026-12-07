@@ -12,6 +12,7 @@ use super::live::{live_layers, live_state, live_status, LiveLayer, Tab, NO_VALUE
 use super::panel::{flyout_body, flyout_file, flyout_rows, games_fixed, Rect};
 use super::sizes::{area_label, area_preview, aspect_text, mode_text, size_text, AreaPicture};
 use crate::contract::{Command, Game, Mode, Snapshot, UpdateStep, DELAY_CHOICES};
+use crate::updater::step_text;
 
 /// The flyout's fonts (`Theme.Fonts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -827,22 +828,19 @@ impl Builder<'_> {
     /// Wide enough for every step the update button shows, so it never outgrows its place.
     fn update_width(&self) -> i32 {
         let (spin, gap) = (self.s(16), self.s(8));
-        ["Downloading", "Verifying", "Restarting", "After the game", "Update failed"]
+        use UpdateStep::*;
+        [Downloading, Verifying, Restarting, AfterTheGame, Failed]
+            .map(step_text)
             .iter()
             .map(|step| self.tw(step, Font::Strong) + self.s(12) + spin + gap + self.s(18))
-            .fold(self.tw("Update", Font::Strong) + self.s(24), i32::max)
+            .fold(self.tw(step_text(Ready), Font::Strong) + self.s(24), i32::max)
     }
 
     /// The update's step as the button says it, whether it is under way, and whether a spinner turns.
     fn update_step(&self) -> (&'static str, bool, bool) {
-        match self.snap.update.as_ref().map(|u| u.step) {
-            Some(UpdateStep::Downloading) => ("Downloading", true, true),
-            Some(UpdateStep::Verifying) => ("Verifying", true, true),
-            Some(UpdateStep::Restarting) => ("Restarting", true, true),
-            Some(UpdateStep::AfterTheGame) => ("After the game", true, false),
-            Some(UpdateStep::Failed) => ("Update failed", true, false),
-            _ => ("Update", false, false),
-        }
+        let step = self.snap.update.as_ref().map_or(UpdateStep::Ready, |u| u.step);
+        let spins = matches!(step, UpdateStep::Downloading | UpdateStep::Verifying | UpdateStep::Restarting);
+        (step_text(step), step != UpdateStep::Ready, spins)
     }
 
     /// How wide the update button is now, for its label: what the text beside it can't use.
@@ -1887,7 +1885,7 @@ impl Look {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::prop::{for_all, Gen};
     use crate::ui::render::{dump, scene};
@@ -1907,9 +1905,9 @@ mod tests {
         }
     }
 
-    const WORK: i32 = 1040; // a 1080p screen's working area
+    pub const WORK: i32 = 1040; // a 1080p screen's working area
 
-    fn lay(snap: &Snapshot, view: &View, k: f32, work_area_h: i32) -> Layout {
+    pub fn lay(snap: &Snapshot, view: &View, k: f32, work_area_h: i32) -> Layout {
         let measure = fake(k);
         let metrics = Metrics {
             k,
@@ -1933,7 +1931,7 @@ mod tests {
         }
     }
 
-    fn keys(layout: &Layout) -> Vec<&str> {
+    pub fn keys(layout: &Layout) -> Vec<&str> {
         layout.items.iter().filter_map(|it| it.key.as_deref()).collect()
     }
 

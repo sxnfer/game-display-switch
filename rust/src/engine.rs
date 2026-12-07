@@ -8,11 +8,14 @@
 //! back after the wait (engine/modes.rs, with the rules in resolution.rs), and NVIDIA's scaling set to No scaling
 //! meanwhile (nvidia.rs). A game with its own SDR brightness (brightness.txt) gets that level while it runs with HDR
 //! on, and the level from before comes back when it closes (engine/bright.rs, with the rules in brightness.rs).
+//! Updates are looked for, downloaded and swapped in as the C# app does it (engine/update.rs, with the steps in
+//! updater.rs).
 //!
 //! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
 //! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
 //! handed on from there, one at a time. What other parts need from it are three plain functions, `snapshot`, `send`
-//! and `programs` (contract.rs), and `put_back` for a process that is ending on an error.
+//! and `programs` (contract.rs), and `put_back` for a process that is ending on an error. The flyout is told of a
+//! change (`ui::sync`) once the piece of work that made it is done.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,10 +29,11 @@ use crate::games::{self, ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
 use crate::resolution::{Held, How, Take};
 use crate::switchlog::{kv, then};
-use crate::{brightness, recording, resolution, scan, steam, tray, App, VERSION};
+use crate::{brightness, recording, resolution, scan, steam, tray, ui, updater, App, VERSION};
 
 mod bright;
 mod modes;
+mod update;
 
 // The timers, which tick at the tray icon's window.
 /// The look at the process list: four times a second while no game runs, else once.
@@ -52,8 +56,17 @@ pub const MODE_CHECK: usize = 6;
 /// A stretch that didn't show right after it was set: looked at once more.
 pub const STRETCH_VERIFY: usize = 7;
 const STRETCH_VERIFY_MS: u32 = 500;
+/// The look for an update: a minute after the start, then once a day (engine/update.rs).
+pub const UPDATE_CHECK: usize = 8;
+/// "Restarting" has had its moment: the update is swapped in.
+pub const RESTART: usize = 9;
+/// "Update failed" has had its moment: the button opens up again, with the reason beside it.
+pub const FAILED_BACK: usize = 10;
+/// What the start used is given back to Windows once it has settled.
+pub const TRIM: usize = 11;
+const TRIM_MS: u32 = 5000;
 
-const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
+const HOTKEY_TEXT: &str = tray::HOTKEY_TEXT;
 const NO_LONGER_NEEDED: &str = "nothing needs HDR on it any more";
 
 /// The wait before SDR comes back, as it is used: whatever the registry holds, the timer can run it.
@@ -221,6 +234,9 @@ pub struct Engine {
     bright_set: i32,
     /// The display whose level the user moved during the game: left alone until no game wants a level.
     bright_left: Option<String>,
+
+    // ---- updates (engine/update.rs) ----
+    updates: update::Updates,
 }
 
 thread_local! {
@@ -245,7 +261,7 @@ pub fn with<R>(work: impl FnOnce(&mut Engine) -> R) -> Option<R> {
     })?;
     // Only now, with the engine free again: the flyout asks for a snapshot from in here.
     if sync {
-        crate::flyout_sync();
+        ui::sync();
     }
     Some(result)
 }
@@ -274,10 +290,11 @@ fn programs() -> Vec<String> {
     scan::windowed_names(&procs.list, &scan::windowed_pids())
 }
 
-/// For the end-to-end tests, and only in a test run: a command as the flyout will send it (1: pause or resume, 2:
-/// the wait in seconds, 3: scan for games, 4: SDR while recording on or off, 5: the SDR brightness of the first game
-/// on the HDR list, below 0 for Windows' own; anything else: none), and then everything the flyout would be given,
-/// written to snapshot.txt in the data folder.
+/// For the end-to-end tests, and only in a test run: a command as the flyout sends it (1: pause or resume, 2: the
+/// wait in seconds, 3: scan for games, 4: SDR while recording on or off, 5: the SDR brightness of the first game on
+/// the HDR list, below 0 for Windows' own, 6: look for an update now, at the address update.url names, 7: install
+/// the update found; anything else: none), and then everything the flyout would be given, written to snapshot.txt
+/// in the data folder.
 pub fn test_command(app: &App, what: usize, value: isize) {
     let host = host();
     match what {
@@ -291,6 +308,10 @@ pub fn test_command(app: &App, what: usize, value: isize) {
                 (host.send)(Command::SetBrightness { exe, level });
             }
         }
+        6 => {
+            with(Engine::check_for_update);
+        }
+        7 => (host.send)(Command::InstallUpdate),
         _ => {}
     }
     let text = format!("{:#?}\r\nprograms: {:?}\r\n", (host.snapshot)(), (host.programs)());
@@ -427,6 +448,7 @@ impl Engine {
             bright_back: -1,
             bright_set: -1,
             bright_left: None,
+            updates: update::Updates::default(),
         };
         let first_run = !app.data.dir.join("games.txt").exists();
         engine.load_list();
@@ -481,6 +503,11 @@ impl Engine {
         } else {
             tray::set_timer(LATER, LATER_MS);
         }
+        tray::set_timer(TRIM, TRIM_MS);
+        // Updates: the first look a minute after the start, then once a day. A build without a version never looks.
+        if updater::enabled(updater::current()) {
+            tray::set_timer(UPDATE_CHECK, update::FIRST_CHECK_MS);
+        }
         engine
     }
 
@@ -528,6 +555,13 @@ impl Engine {
                 tray::kill_timer(LATER);
                 self.scan_in_background(false);
             }
+            TRIM => {
+                tray::kill_timer(TRIM);
+                discover::trim();
+            }
+            UPDATE_CHECK => self.update_timer(),
+            RESTART => self.restart(),
+            FAILED_BACK => self.update_failed_shown(),
             _ => {}
         }
     }
@@ -539,6 +573,9 @@ impl Engine {
             tray::FILES_CHANGED => tray::set_timer(RELOAD, RELOAD_MS), // again from the start with every change
             tray::STEAM_STARTED => self.steam_started(value as i32),
             tray::SCANNED => self.scanned(),
+            tray::UPDATE_CHECKED => self.update_checked(),
+            tray::UPDATE_VERIFYING => self.update_verifying(),
+            tray::UPDATE_DOWNLOADED => self.update_downloaded(),
             tray::DISPLAY_CHANGED => {
                 self.last_change = self.now_ms();
                 self.on_display_changed(true);
@@ -587,8 +624,8 @@ impl Engine {
             Command::SetArea { exe, mode } => self.set_profile(&exe, mode),
             Command::SetStretch { exe, mode } => self.set_stretch(&exe, mode),
             Command::SetBrightness { exe, level } => self.set_brightness(&exe, level),
-            Command::SetStartWithWindows(_) => {} // the join slice, with the Settings tab
-            Command::InstallUpdate => {}          // the updater's
+            Command::SetStartWithWindows(on) => self.set_start_with_windows(on),
+            Command::InstallUpdate => self.install_update(),
         }
     }
 
@@ -596,6 +633,11 @@ impl Engine {
 
     fn hdr_running(&self) -> bool {
         self.running.iter().any(|r| self.listed.contains(&r.name))
+    }
+
+    /// Steam's Play was pressed, and the game is yet to appear (the STEAM timer runs).
+    fn steam_starting(&self) -> bool {
+        self.steam.is_some()
     }
 
     /// Follows a running game: HDR now, back once it closes.
@@ -910,6 +952,7 @@ impl Engine {
             self.follow_game_screens();
             self.retry_sdr();
             self.scan_mode();
+            self.finish_update(); // a checked update waiting for the game to close
         }
         self.set_scan_rate();
     }
@@ -1184,7 +1227,7 @@ impl Engine {
         let mut changed = false;
         for display in on {
             // Windows may refuse: tried a few times for this game on this screen, then said once and left alone
-            // until the game is next started.
+            // till the game is next started.
             let at = screens.iter().position(|screen| screen.as_deref() == Some(&display.gdi));
             let game = at.map_or("", |at| hdr_games[at].as_str());
             let key = format!("on|{game}|{}", display.key());
@@ -1373,6 +1416,17 @@ impl Engine {
         self.recorders = recording::parse(&lines);
         if self.recorder.as_ref().is_some_and(|exe| !self.recorders.contains_key(exe)) {
             self.set_recorder(None); // taken off the list
+        }
+    }
+
+    /// Start with Windows on or off. A Run key that can't be changed (a policy, security software) is logged and
+    /// left as it is.
+    fn set_start_with_windows(&mut self, on: bool) {
+        let done = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| self.app.data.set_start_with_windows(on, &exe));
+        if let Err(e) = done {
+            self.app.guard.error("Couldn't change Start with Windows", &e);
         }
     }
 
@@ -1586,7 +1640,19 @@ impl Engine {
                 then("putting back whatever is still switched"),
             ],
         );
-        for timer in [SCAN, GRACE, RELOAD, STEAM, LATER, MODE_CHECK, STRETCH_VERIFY] {
+        for timer in [
+            SCAN,
+            GRACE,
+            RELOAD,
+            STEAM,
+            LATER,
+            MODE_CHECK,
+            STRETCH_VERIFY,
+            UPDATE_CHECK,
+            RESTART,
+            FAILED_BACK,
+            TRIM,
+        ] {
             tray::kill_timer(timer);
         }
         (self.grace, self.steam, self.mode_check, self.stretch_verify) = (None, None, false, false);
@@ -1647,7 +1713,7 @@ impl Engine {
             settings: Settings {
                 delay_secs: self.delay,
                 sdr_while_recording: self.sdr_while_recording,
-                ..Default::default()
+                start_with_windows: data.starts_with_windows(),
             },
             live: Live {
                 paused: self.paused,
@@ -1669,6 +1735,7 @@ impl Engine {
                 active: self.active(),
                 scaling_stray: self.scaling_stray(),
                 recorder: self.recorder.as_deref().map(|exe| recording::shown_name(&self.recorders, exe)),
+                steam_starting: self.steam_starting(),
             },
             games: games.collect(),
             displays: displays
@@ -1687,7 +1754,7 @@ impl Engine {
             notice: self.notice.clone(),
             scanning: self.scanning.is_some(),
             windows_sdr_level: self.windows_sdr_level(),
-            ..Default::default()
+            update: self.update_shown(),
         }
     }
 }
@@ -2956,10 +3023,9 @@ mod runs {
         assert!(!e.list.excluded.contains(&"cs2".to_string()) && e.running.len() == 2, "and back");
         rig.lines();
 
-        // What later slices do is accepted, and does nothing yet.
+        // A profile or stretch put back for a game that has none, and an update with none found: nothing to do.
         let before = e.snapshot();
         for command in [
-            Command::SetStartWithWindows(true),
             Command::InstallUpdate,
             Command::SetArea {
                 exe: "cs2".to_string(),
@@ -2969,7 +3035,6 @@ mod runs {
                 exe: "cs2".to_string(),
                 mode: None,
             },
-            Command::Exit,
         ] {
             e.send(command);
         }
@@ -3030,9 +3095,9 @@ mod runs {
         }
         assert!(rig.lines().is_empty(), "ten seconds of looks: not a line in display.log");
         assert_eq!(
-            vec![(SCAN, 250), (LATER, 30_000)],
+            vec![(SCAN, 250), (LATER, 30_000), (TRIM, 5_000)],
             TIMERS.with_borrow(|timers| timers.clone().into_iter().collect::<Vec<_>>()),
-            "the looks' timer, and the game scan's half a minute after the start"
+            "the looks' timer, the game scan's half a minute after the start, and the trim's"
         );
         assert_eq!(shown, SHOWN.with_borrow(Clone::clone));
         assert!(!rig.dir.join("error.log").exists() && !rig.dir.join("hdr.state").exists());
@@ -3334,10 +3399,11 @@ mod runs {
                 hdr_on: true,
                 hdr_ours: true,
                 screen: Some("LG 27GR95QE".to_string()),
+                steam_starting: true,
                 ..Default::default()
             },
             live(&e),
-            "and Live has no game either"
+            "and Live has no game either, only that Steam is starting one (an update waits)"
         );
         for _ in 0..8 {
             e.last_chores = -1;
@@ -4000,7 +4066,7 @@ mod runs {
         }
         assert!(rig.lines().is_empty() && !e.sync_due);
         assert_eq!(
-            vec![(SCAN, 250), (LATER, 30_000)],
+            vec![(SCAN, 250), (LATER, 30_000), (TRIM, 5_000)],
             TIMERS.with_borrow(|timers| timers.clone().into_iter().collect::<Vec<_>>()),
             "no timer of its own: the recorder is seen by the looks for games"
         );
@@ -5467,5 +5533,642 @@ mod runs {
         assert_eq!(Some(r"\\?\DISPLAY#DEL#2|2500|3000".to_string()), bright_state(&rig));
         game_closes(&mut e, 4120);
         assert_eq!((vec![2000, 2500], None), (sdr(&rig), bright_state(&rig)));
+    }
+
+    use crate::contract::UpdateStep;
+    use crate::ui::layout::tests::{keys, lay, WORK};
+    use crate::ui::layout::View;
+    use crate::ui::live::{Tab, TABS};
+    use crate::ui::sample;
+    use crate::updater::Version;
+    use std::path::Path;
+
+    // ---- the join: the flyout's snapshot from the real engine, every command, the update ----
+
+    /// The harness's display: the LG with its modes, a level Windows' slider is at (20) and NVIDIA's scaling at Full
+    /// screen. For the stretch, at No scaling already: the C# app takes the scaling for a stretch too, and the
+    /// harness's stretch shows it not taken (ScalingBack -1), which is what a driver already at No scaling gives.
+    fn harness_lg(state: &str) -> String {
+        let nvidia = if state == "stretch" { 3 } else { 2 };
+        LG_MODES.replace("hdr primary|", &format!("hdr primary sdr=2000 nvidia={nvidia}|"))
+    }
+
+    /// The engine in one of the sample's six states (ui/sample.rs), with the harness's lists, areas, levels, Start
+    /// with Windows on and version 1.9.0 offered.
+    fn harness_engine(state: &str) -> (Rig, Engine) {
+        let rig = setup(&HARNESS, &[&harness_lg(state)]);
+        fs::write(
+            rig.dir.join("resolutions.txt"),
+            "cs2.exe 2368x1332\r\nvalorant.exe 2368x1332 stretch 1776x1332\r\nr5apex.exe 2304x1296@240\r\nstardewvalley.exe 1920x1080\r\n",
+        )
+        .unwrap();
+        fs::write(
+            rig.dir.join("brightness.txt"),
+            "cs2.exe 40\r\ncyberpunk2077.exe 60\r\nforzahorizon5.exe 30\r\n",
+        )
+        .unwrap();
+        rig.app
+            .data
+            .set_start_with_windows(true, Path::new(r"C:\Apps\HdrSwitch.exe"))
+            .unwrap();
+        if state == "recording" {
+            rig.app.data.write_int("SdrWhileRecording", 1);
+        }
+        let game = match state {
+            "stretch" => vec![(4120, "valorant.exe", 0.1, Some(D1))],
+            "idle" => vec![],
+            _ => vec![(4120, "cs2.exe", 0.1, Some(D1))],
+        };
+        let mut programs = game.clone();
+        if state == "recording" {
+            programs.push(OBS);
+        }
+        programs.push((9, "discord.exe", 50.0, Some(D1)));
+        run(&programs);
+        let mut e = Engine::start(rig.app);
+        e.updates.found = Some(offered(Version(1, 9, 0)));
+        match state {
+            "paused" => e.send(Command::SetPaused(true)),
+            "grace" => {
+                run(&[(9, "discord.exe", 50.0, Some(D1))]);
+                e.posted(tray::EXITED, 4120);
+            }
+            _ => {}
+        }
+        (rig, e)
+    }
+
+    fn offered(version: Version) -> updater::Release {
+        updater::Release {
+            version,
+            exe_url: "https://example.invalid/HdrSwitch.exe".to_string(),
+            sums_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
+            sig_url: "https://example.invalid/SHA256SUMS.txt.sig".to_string(),
+        }
+    }
+
+    /// What the flyout reads, by shape: which options are set, which lists are filled, which texts are not empty.
+    fn shape(s: &Snapshot) -> Vec<(&'static str, bool)> {
+        let (live, app, d) = (&s.live, &s.app, s.displays.first());
+        let games = |f: fn(&contract::Game) -> bool| s.games.iter().any(f);
+        let active = live.active.as_ref();
+        vec![
+            (
+                "app texts",
+                [&app.version, &app.hotkey_text, &app.data_dir, &app.games_file]
+                    .iter()
+                    .all(|t| !t.is_empty()),
+            ),
+            (
+                "app files",
+                [&app.resolutions_file, &app.brightness_file, &app.switch_log_file]
+                    .iter()
+                    .all(|t| !t.is_empty()),
+            ),
+            ("hotkey", app.hotkey_registered),
+            ("delay", s.settings.delay_secs > 0),
+            ("sdr while recording", s.settings.sdr_while_recording),
+            ("start with windows", s.settings.start_with_windows),
+            ("paused", live.paused),
+            ("hdr supported", live.hdr_supported),
+            ("hdr on", live.hdr_on),
+            ("hdr ours", live.hdr_ours),
+            ("game", live.game.is_some()),
+            ("screen", live.screen.as_ref().is_some_and(|t| !t.is_empty())),
+            ("grace", live.grace_left_ms.is_some()),
+            ("brightness", live.brightness.is_some()),
+            ("brightness left", live.brightness_left),
+            ("active", active.is_some()),
+            ("active stretched", active.is_some_and(|a| a.area.is_some())),
+            ("active scaling", active.is_some_and(|a| a.scaling_taken)),
+            (
+                "active texts",
+                active.is_none_or(|a| !a.display.is_empty() && a.back.width > 0 && a.mode.width > 0),
+            ),
+            ("scaling stray", live.scaling_stray),
+            ("recorder", live.recorder.as_ref().is_some_and(|t| !t.is_empty())),
+            ("steam starting", live.steam_starting),
+            ("games", s.games.len() == 10),
+            (
+                "game texts",
+                s.games
+                    .iter()
+                    .all(|g| !g.exe.is_empty() && !g.name.is_empty() && !g.display.is_empty()),
+            ),
+            ("labels", games(|g| !g.label.is_empty())),
+            ("never", games(|g| !g.hdr)),
+            ("running", games(|g| g.running)),
+            ("levels", games(|g| g.brightness.is_some())),
+            ("areas", games(|g| g.area.is_some())),
+            ("stretches", games(|g| g.stretch.is_some())),
+            ("problems", games(|g| g.problem.is_some())),
+            ("displays", s.displays.len() == 1),
+            (
+                "display texts",
+                d.is_some_and(|d| !d.gdi.is_empty() && !d.name.is_empty() && d.primary),
+            ),
+            ("panel", d.is_some_and(|d| d.panel.is_some())),
+            ("current", d.is_some_and(|d| d.current.is_some())),
+            ("inches", d.is_some_and(|d| d.inches > 0.0)),
+            ("modes", d.is_some_and(|d| !d.modes.is_empty())),
+            ("nvidia", d.is_some_and(|d| d.nvidia)),
+            ("scanning", s.scanning),
+            (
+                "update",
+                s.update.as_ref().is_some_and(|u| !u.version.is_empty() && u.note.is_none()),
+            ),
+            ("notice", s.notice.is_some()),
+            ("windows level", s.windows_sdr_level.is_some()),
+        ]
+    }
+
+    /// Every view of the flyout that a state shows: the three tabs, and the page of the game Live is about.
+    fn views(s: &Snapshot) -> Vec<View> {
+        let mut views: Vec<View> = TABS.map(|tab| View { tab, ..View::default() }).to_vec();
+        views.push(View {
+            tab: Tab::Games,
+            page: Some(s.live.game.clone().unwrap_or("cs2".to_string())),
+            ..View::default()
+        });
+        views
+    }
+
+    fn check_join(state: &str) {
+        let (_rig, e) = harness_engine(state);
+        let real = e.snapshot();
+        let made_up = sample::sample(state);
+        assert_eq!(shape(&made_up), shape(&real), "{state}: the snapshot's shape");
+        for view in views(&made_up) {
+            let (want, got) = (lay(&made_up, &view, 1.0, WORK), lay(&real, &view, 1.0, WORK));
+            assert_eq!(keys(&want), keys(&got), "{state}: the items of {view:?}");
+        }
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_running_has() {
+        check_join("running");
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_stretch_has() {
+        check_join("stretch");
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_grace_has() {
+        check_join("grace");
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_recording_has() {
+        check_join("recording");
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_paused_has() {
+        check_join("paused");
+    }
+
+    #[test]
+    fn the_engine_gives_the_flyout_what_the_sample_idle_has() {
+        check_join("idle");
+    }
+
+    // ---- every command, as the flyout sends it: through host(), done before send returns ----
+
+    /// The engine started as the app starts it (engine::start), with cs2 listed and running on the LG with its modes.
+    fn hosted() -> Rig {
+        let rig = setup(&[CS2], &[&harness_lg("running")]);
+        run(&[(4120, "cs2.exe", 0.1, Some(D1)), (9, "discord.exe", 50.0, Some(D1))]);
+        start(rig.app);
+        rig.lines();
+        rig
+    }
+
+    fn snap() -> Snapshot {
+        (host().snapshot)()
+    }
+
+    fn send(command: Command) {
+        (host().send)(command);
+    }
+
+    fn cs2_row() -> contract::Game {
+        snap().games.into_iter().find(|g| g.exe == "cs2").unwrap()
+    }
+
+    #[test]
+    fn set_paused_puts_hdr_back_and_resumes() {
+        let rig = hosted();
+        send(Command::SetPaused(true));
+        assert_eq!(vec![false], rig.hdr(), "HDR back");
+        assert!(snap().live.paused && !snap().live.hdr_on);
+        assert!(names(&rig.lines()).contains(&"pause"), "a pause line in display.log");
+        send(Command::SetPaused(false));
+        assert_eq!(vec![true], rig.hdr());
+        assert!(!snap().live.paused && snap().live.hdr_ours);
+        assert!(names(&rig.lines()).contains(&"resume"));
+    }
+
+    #[test]
+    fn set_sdr_while_recording_is_saved_in_the_registry() {
+        let rig = hosted();
+        send(Command::SetSdrWhileRecording(true));
+        assert_eq!(Some(1), rig.app.data.read_int("SdrWhileRecording"));
+        assert!(snap().settings.sdr_while_recording);
+        send(Command::SetSdrWhileRecording(false));
+        assert_eq!(Some(0), rig.app.data.read_int("SdrWhileRecording"));
+        assert!(!snap().settings.sdr_while_recording);
+    }
+
+    #[test]
+    fn set_delay_is_saved_in_the_registry() {
+        let rig = hosted();
+        send(Command::SetDelay(10));
+        assert_eq!((Some(10), 10), (rig.app.data.read_int("SdrDelay"), snap().settings.delay_secs));
+    }
+
+    #[test]
+    fn set_start_with_windows_writes_the_run_key_as_the_c_sharp_app() {
+        let rig = hosted();
+        let value = || crate::data::registry::read_text(crate::data::Hive::User, crate::data::RUN_KEY, "HDR Switch Test");
+        assert!(!snap().settings.start_with_windows);
+        send(Command::SetStartWithWindows(true));
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(Some(format!("\"{}\"", exe.display())), value(), "the exe's path in quotes");
+        assert!(snap().settings.start_with_windows);
+        assert_eq!(
+            None,
+            crate::data::registry::read_text(crate::data::Hive::User, crate::data::RUN_KEY, "HDR Switch"),
+            "never the real one"
+        );
+        send(Command::SetStartWithWindows(false));
+        assert_eq!(None, value(), "the value goes");
+        assert!(!snap().settings.start_with_windows);
+        send(Command::SetStartWithWindows(false));
+        assert!(!rig.dir.join("error.log").exists(), "off twice is no error");
+    }
+
+    #[test]
+    fn scan_for_games_shows_and_ends() {
+        let rig = hosted();
+        steam_games(&rig, &[(1145350, "Hades II", "Hades2.exe")]);
+        send(Command::ScanForGames);
+        assert!(snap().scanning, "the flyout shows it");
+        with(|e| e.posted(tray::SCANNED, 0));
+        assert!(!snap().scanning);
+        assert!(crate::testkit::text_of(&rig.dir.join("games.txt")).contains("hades2.exe"));
+        assert!(snap().games.iter().any(|g| g.exe == "hades2" && g.label == "Steam: Hades II"));
+        assert_eq!(1, said().len(), "and says what it found");
+    }
+
+    #[test]
+    fn set_game_hdr_adds_a_program_and_moves_a_game_to_never() {
+        let rig = hosted();
+        send(Command::SetGameHdr {
+            exe: "discord".to_string(),
+            on: true,
+        });
+        let file = crate::testkit::text_of(&rig.dir.join("games.txt"));
+        assert!(file.contains("discord.exe"), "{file}");
+        let shown = snap();
+        let discord = shown.games.iter().find(|g| g.exe == "discord").unwrap();
+        assert!(discord.hdr && discord.running && discord.label == "added by hand");
+        send(Command::SetGameHdr {
+            exe: "cs2".to_string(),
+            on: false,
+        });
+        let file = crate::testkit::text_of(&rig.dir.join("games.txt"));
+        assert!(file.contains("# Never switch HDR for these:\r\n-cs2.exe "), "{file}");
+        assert!(!cs2_row().hdr);
+        assert_eq!(Some("discord"), snap().live.game.as_deref(), "Live is about the game with HDR now");
+    }
+
+    #[test]
+    fn set_brightness_writes_brightness_txt_and_sets_the_level() {
+        let rig = hosted();
+        send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: Some(45),
+        });
+        assert!(crate::testkit::text_of(&rig.dir.join("brightness.txt"))
+            .ends_with("\r\ncs2.exe                             45    # Steam: Counter-Strike 2\r\n"));
+        assert_eq!(
+            (Some(45), Some(45)),
+            (cs2_row().brightness, snap().live.brightness),
+            "and set at once"
+        );
+        send(Command::SetBrightness {
+            exe: "cs2".to_string(),
+            level: None,
+        });
+        assert!(!crate::testkit::text_of(&rig.dir.join("brightness.txt")).contains("cs2.exe"));
+        assert_eq!((None, None), (cs2_row().brightness, snap().live.brightness));
+    }
+
+    #[test]
+    fn set_area_and_set_stretch_write_resolutions_txt_and_switch() {
+        let rig = hosted();
+        let file = || crate::testkit::text_of(&rig.dir.join("resolutions.txt"));
+        send(Command::SetArea {
+            exe: "cs2".to_string(),
+            mode: Some(COMP),
+        });
+        assert!(
+            file().contains("cs2.exe                             2368x1332@240    # Steam: Counter-Strike 2\r\n"),
+            "{}",
+            file()
+        );
+        assert_eq!((Some(COMP), Some(COMP)), (cs2_row().area, snap().live.active.map(|a| a.mode)));
+        let own = Mode {
+            width: 1776,
+            height: 1332,
+            hz: 0,
+        };
+        send(Command::SetStretch {
+            exe: "cs2".to_string(),
+            mode: Some(own),
+        });
+        assert!(file().contains("2368x1332@240    stretch 1776x1332  # Steam"), "{}", file());
+        assert_eq!(Some(own), cs2_row().stretch);
+        assert!(snap().live.active.is_some_and(|a| a.area.is_some()), "stretched over the area");
+        send(Command::SetStretch {
+            exe: "cs2".to_string(),
+            mode: None,
+        });
+        assert_eq!(None, cs2_row().stretch);
+        send(Command::SetArea {
+            exe: "cs2".to_string(),
+            mode: None,
+        });
+        assert!(!file().contains("cs2.exe"));
+        assert_eq!((None, None), (cs2_row().area, snap().live.active));
+        assert_eq!(Some(NATIVE), desktop(&rig, SCREEN_1), "the mode back");
+    }
+
+    #[test]
+    fn exit_puts_everything_back_in_the_c_sharp_order() {
+        let rig = hosted();
+        send(Command::Exit);
+        let lines = rig.lines();
+        assert_eq!(Some(&"exit"), names(&lines).first(), "the exit line first: {lines:?}");
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "HDR back, nothing left to put back");
+        assert!(TIMERS.with_borrow(|timers| timers.is_empty()), "every timer stopped");
+        assert!(crate::tray::sim::REMOVED.get(), "the icon gone");
+        send(Command::Exit);
+        assert!(rig.lines().is_empty(), "once only");
+    }
+
+    #[test]
+    fn a_panic_in_the_engines_work_is_its_own_and_the_engine_carries_on() {
+        let rig = hosted();
+        assert_eq!(None, crate::carry_on(|| with(|_| panic!("a test's panic"))));
+        send(Command::SetPaused(true));
+        assert!(snap().live.paused, "the engine is free again");
+        assert_eq!(vec![false], rig.hdr());
+    }
+
+    // ---- the update, through the real call sites, with a stand-in signer and server ----
+    //
+    // As updater.rs's own checks do elsewhere than Windows: a stand-in hash (FNV-1a) for SHA256, and a "signature"
+    // that is that hash of the file, so what is fetched, compared and refused is the app's own code. The "server" is a
+    // table of addresses, each check under an address of its own.
+
+    static SERVED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    fn stand_in_hash(data: &[u8]) -> String {
+        let h = data.iter().fold(14_695_981_039_346_656_037u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(1_099_511_628_211)
+        });
+        format!("{h:016x}")
+    }
+
+    fn stand_in_sign(data: &[u8]) -> String {
+        format!("signed {}", stand_in_hash(data))
+    }
+
+    fn stand_in_verify(data: &[u8], sig: &str) -> bool {
+        sig == stand_in_sign(data)
+    }
+
+    fn stand_in_get(url: &str, _limit: usize) -> Result<Vec<u8>, String> {
+        let served = SERVED.lock().unwrap();
+        let found = served.iter().find(|(at, _)| at == url);
+        found.map(|(_, bytes)| bytes.clone()).ok_or_else(|| format!("nothing at {url}"))
+    }
+
+    /// A release served under an address of its own: tagged `tag`, its checksum file built as `built`, the exe
+    /// `exe` with the checksum of `summed`, signed or not. The running version is 1.6.1, its exe in the data folder.
+    fn release(rig: &Rig, tag: &str, built: &str, exe: &[u8], summed: &[u8], signed: bool) -> updater::Net {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = format!("https://release{}.test/", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let sums = format!("# version {built}\n{}  HdrSwitch.exe\n", stand_in_hash(summed));
+        let sig = if signed {
+            stand_in_sign(sums.as_bytes())
+        } else {
+            "signed by someone else".to_string()
+        };
+        let asset = |name: &str| format!(r#"{{"name": "{name}", "browser_download_url": "{base}{name}"}}"#);
+        let json = format!(
+            r#"{{"tag_name": "v{tag}", "assets": [{}, {}, {}]}}"#,
+            asset("HdrSwitch.exe"),
+            asset("SHA256SUMS.txt"),
+            asset("SHA256SUMS.txt.sig")
+        );
+        let mut served = SERVED.lock().unwrap();
+        for (name, bytes) in [
+            ("releases/latest", json.into_bytes()),
+            ("HdrSwitch.exe", exe.to_vec()),
+            ("SHA256SUMS.txt", sums.into_bytes()),
+            ("SHA256SUMS.txt.sig", sig.into_bytes()),
+        ] {
+            served.push((format!("{base}{name}"), bytes));
+        }
+        fs::write(rig.dir.join("HdrSwitch.exe"), b"the running version").unwrap();
+        updater::Net {
+            latest: vec![format!("{base}releases/latest")],
+            downloads: vec![base],
+            get: stand_in_get,
+            verify: stand_in_verify,
+            sha256: stand_in_hash,
+            current: Version(1, 6, 1),
+            exe: rig.dir.join("HdrSwitch.exe"),
+        }
+    }
+
+    const NEW: &[u8] = b"version 1.7.0";
+
+    /// The engine as the app starts it, with nothing running and this release to find.
+    fn updatable(tag: &str, built: &str, exe: &[u8], summed: &[u8], signed: bool) -> Rig {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[]);
+        start(rig.app);
+        let net = release(&rig, tag, built, exe, summed, signed);
+        with(|e| e.updates.net = Some(net));
+        rig
+    }
+
+    /// The update timer ticks, and the check's thread is heard from.
+    fn look_for_update() {
+        with(|e| e.on_timer(UPDATE_CHECK));
+        assert_eq!(Some(update::DAILY_MS), timer(UPDATE_CHECK), "the next look in a day");
+        with(|e| e.posted(tray::UPDATE_CHECKED, 0));
+    }
+
+    fn step() -> Option<(UpdateStep, Option<String>)> {
+        snap().update.map(|u| (u.step, u.note))
+    }
+
+    /// The download's thread is heard from: "Verifying" as it gets there, then done.
+    fn downloaded() {
+        with(|e| e.posted(tray::UPDATE_VERIFYING, 0));
+        assert_eq!(Some((UpdateStep::Verifying, None)), step());
+        with(|e| e.posted(tray::UPDATE_DOWNLOADED, 0));
+    }
+
+    fn error_log(rig: &Rig) -> String {
+        crate::testkit::text_of(&rig.dir.join("error.log"))
+    }
+
+    #[test]
+    fn an_update_goes_from_the_check_to_the_swap() {
+        let rig = updatable("1.7.0", "1.7.0", NEW, NEW, true);
+        assert_eq!(None, timer(UPDATE_CHECK), "a build without a version never looks by itself");
+        look_for_update();
+        assert_eq!(vec!["Version 1.7.0 is available. Click the tray icon to update."], said());
+        assert_eq!(Some((UpdateStep::Ready, None)), step(), "the flyout offers it");
+        assert_eq!("1.7.0", snap().update.unwrap().version);
+        with(|e| e.posted(tray::UPDATE_CHECKED, 0));
+        look_for_update();
+        assert!(said().is_empty(), "found once: no more looks");
+
+        send(Command::InstallUpdate);
+        assert_eq!(Some((UpdateStep::Downloading, None)), step());
+        send(Command::InstallUpdate);
+        downloaded();
+        assert_eq!(Some((UpdateStep::Restarting, None)), step(), "nothing holds it back");
+        assert_eq!(Some(updater::STEP_MS as u32), timer(RESTART), "Restarting has its moment");
+        with(|e| e.on_timer(RESTART));
+        assert_eq!(NEW, fs::read(rig.dir.join("HdrSwitch.exe")).unwrap().as_slice(), "swapped");
+        assert_eq!(
+            b"the running version".as_slice(),
+            fs::read(rig.dir.join("HdrSwitch.old.exe")).unwrap().as_slice()
+        );
+        // Here the new "exe" can't start: the C# app's path for a new version that didn't start.
+        assert_eq!(vec!["Updated to 1.7.0 – restart Display Switch to finish."], said());
+        assert!(error_log(&rig).contains("Update: starting the new version"), "{}", error_log(&rig));
+        assert_eq!((None, None), (snap().update, timer(RESTART)));
+        look_for_update();
+        assert!(said().is_empty(), "installed: no more looks");
+        assert!(!crate::tray::sim::CLOSED.get(), "and this copy carries on");
+    }
+
+    #[test]
+    fn an_update_waits_for_the_game_the_countdown_and_steam() {
+        let rig = setup(&[CS2], &[LG]);
+        install_steam(&rig);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        start(rig.app);
+        let net = release(&rig, "1.7.0", "1.7.0", NEW, NEW, true);
+        with(|e| e.updates.net = Some(net));
+        look_for_update();
+        said();
+        send(Command::InstallUpdate);
+        downloaded();
+        let waits = Some((
+            UpdateStep::AfterTheGame,
+            Some("Downloaded and checked. It installs once the game has closed and the display is back.".to_string()),
+        ));
+        assert_eq!(waits, step(), "a game runs");
+        assert_eq!(None, timer(RESTART));
+
+        run(&[]);
+        with(|e| e.posted(tray::EXITED, 4120));
+        let chores = || {
+            with(|e| {
+                e.last_chores = -1;
+                e.on_timer(SCAN);
+            })
+        };
+        chores();
+        assert_eq!(waits, step(), "the countdown runs");
+        with(|e| play(e, 730));
+        with(|e| e.on_timer(GRACE));
+        chores();
+        assert!(snap().live.steam_starting);
+        assert_eq!(waits, step(), "Steam is starting a game");
+        with(|e| e.on_timer(STEAM));
+        assert!(!snap().live.steam_starting);
+        chores();
+        assert_eq!(
+            Some(UpdateStep::Restarting),
+            step().map(|s| s.0),
+            "from the scan's chores, once nothing holds it"
+        );
+
+        // A game in Restarting's moment: it waits again.
+        run(&[(4121, "cs2.exe", 0.1, None)]);
+        with(|e| e.on_timer(SCAN));
+        with(|e| e.on_timer(RESTART));
+        assert_eq!(waits, step());
+        assert_eq!(
+            b"the running version".as_slice(),
+            fs::read(rig.dir.join("HdrSwitch.exe")).unwrap().as_slice()
+        );
+    }
+
+    #[test]
+    fn a_release_signed_by_another_key_is_not_offered() {
+        let rig = updatable("1.7.0", "1.7.0", NEW, NEW, false);
+        look_for_update();
+        assert_eq!((None, true), (snap().update, said().is_empty()));
+        assert!(
+            error_log(&rig).contains("Update to 1.7.0 not offered: the release's signature doesn't match"),
+            "{}",
+            error_log(&rig)
+        );
+    }
+
+    #[test]
+    fn a_release_built_as_another_version_is_not_offered() {
+        let rig = updatable("1.7.0", "1.6.0", NEW, NEW, true);
+        look_for_update();
+        assert_eq!(None, snap().update);
+        assert!(error_log(&rig).contains("Update to 1.7.0 not offered: the release is tagged 1.7.0 but was built as 1.6.0"));
+        // Tagged older than this copy: nothing to offer, and nothing to say (the C# app's Parse gives up first).
+        let rig = updatable("1.6.0", "1.6.0", NEW, NEW, true);
+        look_for_update();
+        assert_eq!((None, true), (snap().update, said().is_empty()));
+        assert!(!rig.dir.join("error.log").exists());
+    }
+
+    #[test]
+    fn a_download_that_doesnt_match_its_checksum_fails_and_changes_nothing() {
+        let rig = updatable("1.7.0", "1.7.0", b"something else", NEW, true);
+        look_for_update();
+        said();
+        send(Command::InstallUpdate);
+        downloaded();
+        let why = "the download doesn't match its checksum – nothing was changed.";
+        assert_eq!(Some((UpdateStep::Failed, None)), step(), "the button says so for a moment");
+        assert_eq!(vec![format!("Update failed: {why}")], said());
+        assert_eq!(Some(updater::FAILED_MS as u32), timer(FAILED_BACK));
+        with(|e| e.on_timer(FAILED_BACK));
+        assert_eq!(
+            Some((UpdateStep::Ready, Some(format!("Update failed: {why}")))),
+            step(),
+            "then the reason underneath"
+        );
+        assert_eq!(
+            b"the running version".as_slice(),
+            fs::read(rig.dir.join("HdrSwitch.exe")).unwrap().as_slice()
+        );
+        assert!(!rig.dir.join("HdrSwitch.old.exe").exists());
+
+        // The button again: the reason goes while it tries.
+        send(Command::InstallUpdate);
+        assert_eq!(Some((UpdateStep::Downloading, None)), step());
+        downloaded();
+        with(|e| e.on_timer(FAILED_BACK));
     }
 }

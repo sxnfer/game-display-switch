@@ -64,7 +64,7 @@ pub fn sample(state: &str) -> Snapshot {
     Snapshot {
         app: AppInfo {
             version: crate::VERSION.to_string(),
-            hotkey_text: "Ctrl+Alt+H".to_string(),
+            hotkey_text: crate::tray::HOTKEY_TEXT.to_string(),
             hotkey_registered: true,
             data_dir: r"C:\Sample\HdrSwitch".to_string(),
             games_file: r"C:\Sample\HdrSwitch\games.txt".to_string(),
@@ -90,6 +90,7 @@ pub fn sample(state: &str) -> Snapshot {
             active,
             scaling_stray: false,
             recorder: (state == "recording").then(|| "OBS Studio".to_string()),
+            steam_starting: false,
         },
         games: games
             .into_iter()
@@ -890,6 +891,7 @@ pub mod tests {
                 }),
                 scaling_stray: g.bool(),
                 recorder: maybe(g, |g| g.text(WORD, 0, 12)),
+                steam_starting: g.bool(),
             },
             games,
             displays,
