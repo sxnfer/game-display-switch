@@ -189,15 +189,43 @@ Check 'u4.7b' (-not $s.P.HasExited -and $first[0] -eq '0x80004005|' -and $second
 
 Step 'UI Automation'
 # --- UI Automation, the way Narrator reads it (through Windows' own bridge) -------------------------------------------------------
+# The native UI Automation client (what Narrator uses), declared by hand: only the slots used are named.
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace E2E {
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUia { void _1(); void _2(); void _3(); [PreserveSig] int ElementFromHandle(IntPtr hwnd, out IUiaEl el);
+        void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11(); void _12(); void _13(); void _14(); void _15(); void _16(); void _17(); void _18();
+        [PreserveSig] int CreateTrueCondition([MarshalAs(UnmanagedType.IUnknown)] out object cond); }
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUiaEl { void _1(); void _2(); void _3(); [PreserveSig] int FindAll(int scope, [MarshalAs(UnmanagedType.IUnknown)] object cond, out IUiaArr found);
+        void _5(); void _6(); void _7(); [PreserveSig] int GetCurrentPropertyValue(int id, [MarshalAs(UnmanagedType.Struct)] out object v); }
+    [ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUiaArr { [PreserveSig] int get_Length(out int n); [PreserveSig] int GetElement(int i, out IUiaEl el); }
+    public static class Uia {
+        static string P(IUiaEl e, int id) { object v; return e.GetCurrentPropertyValue(id, out v) == 0 && v != null ? v.ToString() : ""; }
+        // The window's element and its descendants as "control type id:name"; first entry describes the root and its providers.
+        public static string[] Tree(IntPtr hwnd) {
+            var l = new System.Collections.Generic.List<string>();
+            var u = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
+            IUiaEl root; int hr = u.ElementFromHandle(hwnd, out root); if (hr != 0 || root == null) { l.Add("ElementFromHandle 0x" + hr.ToString("X8")); return l.ToArray(); }
+            l.Add(P(root, 30003) + ":" + P(root, 30005) + " [" + P(root, 30107) + "]");
+            object cond; u.CreateTrueCondition(out cond); IUiaArr found; hr = root.FindAll(4, cond, out found); if (hr != 0 || found == null) { l.Add("FindAll 0x" + hr.ToString("X8")); return l.ToArray(); }
+            int n; found.get_Length(out n); for (int i = 0; i < n; i++) { IUiaEl e; if (found.GetElement(i, out e) == 0 && e != null) l.Add(P(e, 30003) + ":" + P(e, 30005)); }
+            return l.ToArray();
+        }
+    }
+}
+'@
+$toldNow = @(Told); $tree = @([E2E.Uia]::Tree((Flyout-Window).Hwnd)); $kids = @($tree | Select-Object -Skip 1)
+$missing = @($toldNow | Where-Object { $n = $_.Name; -not ($kids | Where-Object { ($_ -split ':', 2)[1] -eq $n }) } | ForEach-Object { $_.Name })
+Check 'u4.8' ($tree.Count -gt 0 -and $tree[0] -match ':Display Switch ' -and $toldNow.Count -gt 0 -and $missing.Count -eq 0) 'UI Automation, which Narrator uses, finds every control and text by name through Windows'' bridge' "root $($tree[0]); $($kids.Count) elements for $($toldNow.Count) told items: $(($kids | Select-Object -First 16) -join ' | ')$(if ($missing.Count) { ' ## not found: ' + ($missing -join ', ') })"
 try {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $el = [Windows.Automation.AutomationElement]::FromHandle((Flyout-Window).Hwnd)
-    $kids = $el.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-    $names = @($kids | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''):$($_.Current.Name)" })
-    $toldNow = @(Told).Count
-    Check 'u4.8' ($el.Current.Name -eq 'Display Switch' -and $names.Count -ge $toldNow -and $toldNow -gt 0) 'UI Automation, which Narrator uses, finds the same controls through Windows'' bridge' "root '$($el.Current.Name)' ($($el.Current.ControlType.ProgrammaticName)); $($names.Count) elements for $toldNow told items: $(($names | Select-Object -First 14) -join ' | ')"
-} catch { Check 'u4.8' $false 'UI Automation, which Narrator uses, finds the same controls through Windows'' bridge' "$_" }
-
+    $old = $el.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    Write-Host "         (the older managed UI Automation client, not what Narrator uses: $($old.Count) elements)"
+} catch { Write-Host "         (the older managed UI Automation client: $_)" }
 Step 'the process ends'
 # The process goes away while the object is held: the caller gets an error, nothing else.
 Copy-Item $s.Trace (Join-Path $Out 's12.trace.txt') -ErrorAction SilentlyContinue
