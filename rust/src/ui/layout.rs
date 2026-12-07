@@ -2245,13 +2245,19 @@ mod tests {
         let layout = harness("--tab games --focus row:valorant");
         let text = dump(&layout);
         assert_eq!(layout.items.len(), text.lines().count());
-        assert!(text.contains("tab:games\t62\t6\t55\t36\ttab\tGames\r\n"), "{text}");
+        assert!(text.contains("tab:games\t62\t6\t55\t36\ttab\tGames\tin\r\n"), "{text}");
         assert!(
             text.contains("row:valorant\t12\t268\t348\t44\tbutton\tVALORANT, HDR"),
             "where it is after scrolling: {text}"
         );
-        assert!(text.contains("hdr:cs2\t") && text.contains("\tcheck\tHDR for Counter-Strike 2\r\n"));
-        assert!(text.lines().all(|line| line.split('\t').count() == 7), "seven fields a line");
+        assert!(text.contains("hdr:cs2\t") && text.contains("\tcheck\tHDR for Counter-Strike 2\t"));
+        assert!(text.lines().all(|line| line.split('\t').count() == 8), "eight fields a line");
+        let row = |key: &str| text.lines().find(|l| l.starts_with(key)).expect(key).to_string();
+        assert!(row("row:valorant\t").ends_with("\tin"), "a row in the list: {text}");
+        assert!(row("row:forzahorizon5\t").ends_with("\tin"), "the first row in view");
+        assert!(row("row:eldenring\t").ends_with("\tout"), "the row just above it is scrolled out");
+        let top = text.lines().find(|l| l.starts_with("row:")).expect("the first row");
+        assert!(top.ends_with("\tout"), "the first row is scrolled out of the list: {top}");
     }
 
     #[test]

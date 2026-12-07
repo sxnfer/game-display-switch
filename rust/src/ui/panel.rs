@@ -132,6 +132,7 @@ pub struct FlyoutTrail {
 }
 
 impl FlyoutTrail {
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.steps.len()
     }

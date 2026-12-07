@@ -12,12 +12,12 @@ use crate::contract::Snapshot;
 
 /// The value after a flag, as the C# harness reads it: the token after the flag's first appearance, whatever it
 /// is; None when the flag is absent or last.
-fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+pub fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let at = args.iter().position(|a| a == name)?;
     args.get(at + 1).map(String::as_str)
 }
 
-fn has(args: &[String], name: &str) -> bool {
+pub fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
@@ -32,15 +32,7 @@ pub fn scale(args: &[String]) -> f32 {
 /// The made-up state and the view the arguments ask for.
 pub fn scene(args: &[String]) -> (Snapshot, View) {
     let mut snap = sample(arg(args, "--state").unwrap_or("running"));
-    if has(args, "--no-nvidia") {
-        for display in &mut snap.displays {
-            display.nvidia = false;
-        }
-    }
-    if has(args, "--no-update") {
-        snap.update = None;
-    }
-    snap.notice = arg(args, "--notice").map(String::from);
+    dress(&mut snap, args);
     let shown = arg(args, "--view").unwrap_or("games");
     let view = View {
         tab: match arg(args, "--tab") {
@@ -64,11 +56,27 @@ pub fn scene(args: &[String]) -> (Snapshot, View) {
     (snap, view)
 }
 
-/// The layout as numbers, one line per item: key, x, y, width, height (where it is on the panel), role, and what
-/// it is called.
+/// What the arguments change in the made-up state: no NVIDIA driver, no update waiting, a setup hint.
+pub fn dress(snap: &mut Snapshot, args: &[String]) {
+    if has(args, "--no-nvidia") {
+        for display in &mut snap.displays {
+            display.nvidia = false;
+        }
+    }
+    if has(args, "--no-update") {
+        snap.update = None;
+    }
+    snap.notice = arg(args, "--notice").map(String::from);
+}
+
+/// The layout as numbers, one line per item: key, x, y, width, height (where it is on the panel), role, what it
+/// is called, and `in`, or `out` for a list row scrolled wholly out of the list (a click there doesn't reach it).
 pub fn dump(layout: &Layout) -> String {
     let line = |it: &super::layout::Item| {
         let r = layout.on_screen(it);
+        let c = layout.list_clip;
+        let seen = !it.scrolls || (r.y < c.bottom() && r.bottom() > c.y && r.x < c.right() && r.right() > c.x);
+        let place = if seen { "in" } else { "out" };
         let role = match it.role {
             Role::Button if it.key.is_none() && it.click.is_none() => "paint", // a background: nothing to press
             Role::Button => "button",
@@ -83,7 +91,7 @@ pub fn dump(layout: &Layout) -> String {
             it.key.as_deref().unwrap_or(""),
             it.name.as_deref().or(it.tip.as_deref()).unwrap_or(""),
         );
-        format!("{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\r\n", r.x, r.y, r.width, r.height)
+        format!("{key}\t{}\t{}\t{}\t{}\t{role}\t{text}\t{place}\r\n", r.x, r.y, r.width, r.height)
     };
     layout.items.iter().map(line).collect()
 }
@@ -196,6 +204,7 @@ mod on_windows {
             win11: !has(args, "--win10"),
             thumb: 0.0,
             turn: 0.0,
+            rolls: None,
         };
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {

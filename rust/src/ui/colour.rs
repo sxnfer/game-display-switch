@@ -301,6 +301,90 @@ impl Palette {
     }
 }
 
+/// The palette Windows asks for now: high contrast, the Windows (not app) mode and the accent colour (C#
+/// `Palette.Load`). What can't be read is Windows' default.
+#[cfg(windows)]
+pub fn load() -> Palette {
+    use std::ffi::c_void;
+    use windows::core::w;
+    use windows::Win32::Graphics::Gdi::{
+        GetSysColor, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+        SYS_COLOR_INDEX,
+    };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+
+    /// HIGHCONTRASTW, declared here: its own feature of the windows crate would bring all of UI Accessibility.
+    #[repr(C)]
+    struct HighContrast {
+        size: u32,
+        flags: u32,
+        scheme: *mut u16,
+    }
+    let mut hc = HighContrast {
+        size: size_of::<HighContrast>() as u32,
+        flags: 0,
+        scheme: std::ptr::null_mut(),
+    };
+    // SAFETY: SPI_GETHIGHCONTRAST fills the structure it is given, a local of the size it says.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.size,
+            Some(&mut hc as *mut HighContrast as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    let high_contrast = read.is_ok() && hc.flags & 1 != 0; // HCF_HIGHCONTRASTON
+
+    let (mut light, mut size) = (0u32, 4u32);
+    // SAFETY: a DWORD is written into the local, whose size is given; the key and value names are constants.
+    let light = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+    .then_some(light);
+    let (mut accent, mut size) = ([0u8; 64], 64u32);
+    // SAFETY: at most the buffer's size is written into the local buffer; the names are constants.
+    let got = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(accent.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    let accent = parse_accent(if got { &accent[..size.min(64) as usize] } else { &[] });
+
+    let sys = |i: SYS_COLOR_INDEX| {
+        // SAFETY: reads one of Windows' system colours; no pointers.
+        let v = unsafe { GetSysColor(i) };
+        rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8) // COLORREF: 0x00BBGGRR
+    };
+    let system = SystemColours {
+        window: sys(COLOR_WINDOW),
+        window_text: sys(COLOR_WINDOWTEXT),
+        highlight: sys(COLOR_HIGHLIGHT),
+        highlight_text: sys(COLOR_HIGHLIGHTTEXT),
+        gray_text: sys(COLOR_GRAYTEXT),
+        button_face: sys(COLOR_BTNFACE),
+        control_text: sys(COLOR_BTNTEXT),
+    };
+    Palette::for_mode(mode_for(high_contrast, light), &accent, &system)
+}
+
 /// What a caution bar is filled with (WinUI's SystemFillColorCautionBackground); in high contrast the window's
 /// own colour.
 pub fn caution_fill(p: &Palette) -> Colour {

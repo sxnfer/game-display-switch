@@ -66,6 +66,7 @@ fn number(chars: &[char]) -> Option<i64> {
 }
 
 impl RollText {
+    #[cfg(test)] // what the checks look at; the window draws the characters
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -165,6 +166,7 @@ impl RollText {
     }
 
     /// How wide it will be once it has rolled.
+    #[cfg(test)]
     pub fn target_width(&self) -> f32 {
         self.slots.iter().map(|sl| sl.w_to).sum()
     }
