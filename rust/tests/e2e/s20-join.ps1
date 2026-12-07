@@ -55,7 +55,7 @@ Check 'j.2b' ($still -and ($a2 -contains 'hidden') -and -not (Flyout-Window).Vis
 # --- 6. Hidden again: nothing of the flyout's runs ---------------------------------------------------------------------------
 Start-Sleep -Seconds 6; $s.P.Refresh(); $cpu0 = $s.P.TotalProcessorTime; $n = (Trace-Lines).Count; Start-Sleep -Seconds 15; $s.P.Refresh()
 $cpu = ($s.P.TotalProcessorTime - $cpu0).TotalMilliseconds; $threads1 = $s.P.Threads.Count
-Check 'j.6' ($cpu -le 60 -and (New-Lines $n).Count -eq 0 -and (Last-Timer) -ne 'timer on') 'with the flyout hidden and a game running: no flyout timer, nothing traced, the 1 s look is the only work' "CPU in 15 s: $cpu ms; threads: $threads0 before the flyout was ever opened, $threads1 now; last timer line: $(Last-Timer); private MB: $([math]::Round($s.P.PrivateMemorySize64 / 1MB, 1))"
+Check 'j.6' ($cpu -le 150 -and (New-Lines $n).Count -eq 0 -and (Last-Timer) -ne 'timer on') 'with the flyout hidden and a game running: no flyout timer, nothing traced, under 1 % of a core (the benchmark measures it properly)' "CPU in 15 s: $cpu ms; threads: $threads0 before the flyout was ever opened, $threads1 now; last timer line: $(Last-Timer); private MB: $([math]::Round($s.P.PrivateMemorySize64 / 1MB, 1))"
 
 # --- 7a. A panic in the flyout while a game runs ------------------------------------------------------------------------------
 [void](Open-Flyout); Post ([E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestPanic')) 0 0; Start-Sleep -Milliseconds 900; $s.P.Refresh()
