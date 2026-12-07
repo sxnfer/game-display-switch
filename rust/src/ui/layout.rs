@@ -101,6 +101,36 @@ pub enum Role {
     Slider,
 }
 
+impl Role {
+    /// The MSAA role number a screen reader gets (`AccessibleRole`'s values, which are oleacc's ROLE_SYSTEM_*).
+    pub fn msaa(self) -> u32 {
+        match self {
+            Role::Button => 0x2B, // PushButton
+            Role::Tab => 0x25,    // PageTab
+            Role::Text => 0x29,   // StaticText
+            Role::Check => 0x2C,  // CheckButton
+            Role::Radio => 0x2D,  // RadioButton
+            Role::Edit => 0x2A,   // Text
+            Role::Slider => 0x33,
+        }
+    }
+}
+
+/// The panel itself: a dialog (the C# `PanelAccess.Role`).
+pub const ROLE_DIALOG: u32 = 0x12;
+
+/// MSAA state bits (`AccessibleStates`, oleacc's STATE_SYSTEM_*).
+pub const UNAVAILABLE: u32 = 0x1;
+pub const SELECTED: u32 = 0x2;
+pub const FOCUSED: u32 = 0x4;
+pub const CHECKED: u32 = 0x10;
+pub const EXPANDED: u32 = 0x200;
+pub const COLLAPSED: u32 = 0x400;
+pub const BUSY: u32 = 0x800;
+pub const OFFSCREEN: u32 = 0x1_0000;
+pub const FOCUSABLE: u32 = 0x10_0000;
+pub const SELECTABLE: u32 = 0x20_0000;
+
 /// What a click on an item does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -390,6 +420,53 @@ impl Item {
         self.selected = on;
         self
     }
+
+    /// What a screen reader calls it: its name, else its tooltip.
+    pub fn said(&self) -> Option<&str> {
+        self.name.as_deref().or(self.tip.as_deref())
+    }
+
+    /// The tooltip, when it isn't already the name.
+    pub fn description(&self) -> Option<&str> {
+        self.name.as_ref().and(self.tip.as_deref())
+    }
+
+    /// Told to a screen reader: every control (one that can't be clicked now but is kept for the keyboard too)
+    /// and every text, as long as it has something to be called (the C# `AccessibleItems`).
+    pub fn accessible(&self) -> bool {
+        (self.click.is_some() || self.listed || self.role == Role::Text) && self.said().is_some()
+    }
+
+    /// The state that comes from the item itself: checked, selected, busy, open, or unavailable while it can't be
+    /// clicked (the C# `Marks`).
+    pub fn marks(&self) -> u32 {
+        let mut st = 0;
+        if self.click.is_none() && self.role != Role::Text {
+            st |= UNAVAILABLE; // the update button while busy
+        }
+        if self.role == Role::Tab {
+            st |= SELECTABLE | if self.selected { SELECTED } else { 0 };
+        } else if self.selected {
+            st |= CHECKED;
+        }
+        if self.busy {
+            st |= BUSY;
+        }
+        if let Some(open) = self.expanded {
+            st |= if open { EXPANDED } else { COLLAPSED };
+        }
+        st
+    }
+
+    /// What its default action is called; None: it has none (nothing to click).
+    pub fn default_action(&self) -> Option<&'static str> {
+        self.click.as_ref()?;
+        Some(match self.role {
+            Role::Check => "Toggle",
+            Role::Tab => "Switch",
+            _ => "Press",
+        })
+    }
 }
 
 /// The flyout, laid out.
@@ -412,6 +489,12 @@ impl Layout {
             y: item.rect.y - if item.scrolls { self.scroll } else { 0 },
             ..item.rect
         }
+    }
+
+    /// The items a screen reader is told about, in order: child id n is the n-th of them (1-based), as WinForms
+    /// numbers the children of the C# flyout's accessible object.
+    pub fn told(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| self.items[i].accessible()).collect()
     }
 
     pub fn find(&self, key: &str) -> Option<&Item> {
@@ -2245,19 +2328,30 @@ mod tests {
         let layout = harness("--tab games --focus row:valorant");
         let text = dump(&layout);
         assert_eq!(layout.items.len(), text.lines().count());
-        assert!(text.contains("tab:games\t62\t6\t55\t36\ttab\tGames\tin\r\n"), "{text}");
+        assert!(
+            text.contains("tab:games\t62\t6\t55\t36\ttab\tGames\tin\t2\r\n"),
+            "the second item told: {text}"
+        );
         assert!(
             text.contains("row:valorant\t12\t268\t348\t44\tbutton\tVALORANT, HDR"),
             "where it is after scrolling: {text}"
         );
         assert!(text.contains("hdr:cs2\t") && text.contains("\tcheck\tHDR for Counter-Strike 2\t"));
-        assert!(text.lines().all(|line| line.split('\t').count() == 8), "eight fields a line");
-        let row = |key: &str| text.lines().find(|l| l.starts_with(key)).expect(key).to_string();
+        assert!(text.lines().all(|line| line.split('\t').count() == 9), "nine fields a line");
+        let row = |key: &str| {
+            text.lines()
+                .find(|l| l.starts_with(key))
+                .expect(key)
+                .rsplit_once('\t')
+                .unwrap()
+                .0
+                .to_string()
+        };
         assert!(row("row:valorant\t").ends_with("\tin"), "a row in the list: {text}");
         assert!(row("row:forzahorizon5\t").ends_with("\tin"), "the first row in view");
         assert!(row("row:eldenring\t").ends_with("\tout"), "the row just above it is scrolled out");
         let top = text.lines().find(|l| l.starts_with("row:")).expect("the first row");
-        assert!(top.ends_with("\tout"), "the first row is scrolled out of the list: {top}");
+        assert!(top.contains("\tout\t"), "the first row is scrolled out of the list: {top}");
     }
 
     #[test]
