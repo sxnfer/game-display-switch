@@ -1,6 +1,7 @@
 //! The switch itself: a game from the list starts and HDR goes on; the last one closes and, after the wait, HDR
 //! goes back to SDR. Only HDR this app turned on is turned off, also after the app was killed mid-game (hdr.state),
-//! and nothing switches while the app is paused.
+//! and nothing switches while the app is paused. A Steam game gets its HDR earlier still, the moment Play is pressed
+//! (steam.rs says when that is), and keeps it for up to a minute while its process is yet to appear.
 //!
 //! Everything the app knows is in one `Engine`, which lives on the UI thread and is reached through `with`. Timers,
 //! the hotkey, a game's exit and a saved list all arrive as messages at the tray icon's window (tray.rs) and are
@@ -16,7 +17,7 @@ use crate::contract::{self, AppInfo, Command, Host, Live, Settings, Snapshot};
 use crate::games::{ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
 use crate::switchlog::{kv, then};
-use crate::{scan, tray, App, VERSION};
+use crate::{scan, steam, tray, App, VERSION};
 
 // The timers, which tick at the tray icon's window.
 /// The look at the process list: four times a second while no game runs, else once.
@@ -26,6 +27,11 @@ pub const GRACE: usize = 2;
 /// A list was saved: read again once the saving has stopped for this long.
 pub const RELOAD: usize = 3;
 const RELOAD_MS: u32 = 300;
+/// Play was pressed in Steam, but no game appeared: what was switched for it settles after this long.
+pub const STEAM: usize = 4;
+const STEAM_WAIT_MS: u32 = 60_000;
+/// A process of the game Steam was starting counts as that start for this long after Play.
+const STEAM_START_MS: i64 = 90_000;
 
 const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
 const NOTHING: Option<&str> = None;
@@ -133,6 +139,10 @@ pub struct Engine {
     /// The wait before SDR is running, since then.
     grace: Option<Instant>,
     hotkey: bool,
+    /// The game Steam is starting and its label, while the STEAM timer runs.
+    steam: Option<(String, String)>,
+    /// The game Steam last started, and when: its process showing up isn't another start.
+    prelaunched: Option<(String, i64)>,
     /// The state changed: the flyout is told once this piece of work is done (see `with`).
     sync_due: bool,
 }
@@ -295,6 +305,8 @@ impl Engine {
             delay: valid_delay(app.data.read_int("SdrDelay").unwrap_or(3)),
             grace: None,
             hotkey: false,
+            steam: None,
+            prelaunched: None,
             sync_due: false,
         };
         engine.load_list();
@@ -317,6 +329,8 @@ impl Engine {
             app.guard
                 .error(&format!("Couldn't watch {}", app.data.dir.display()), &e.to_string());
         }
+        #[cfg(windows)]
+        steam::watch(app);
         engine.hotkey = tray::register_hotkey();
         engine.recover_hdr(); // a previous run was killed while a game had its HDR
         engine.rescan(); // games that were already running
@@ -345,6 +359,16 @@ impl Engine {
                 self.log("grace-fire", &[kv("afterSeconds", self.delay)]);
                 self.settle();
             }
+            STEAM => {
+                let Some((game, _)) = self.steam.take() else { return };
+                tray::kill_timer(STEAM);
+                let outcome = "the game Steam was starting didn't appear within 60 s of Play: settling";
+                self.log(
+                    "steam-timeout",
+                    &[kv("steamGame", &game), kv("running", self.running.len()), then(outcome)],
+                );
+                self.settle();
+            }
             RELOAD => {
                 tray::kill_timer(RELOAD);
                 self.load_list();
@@ -360,6 +384,7 @@ impl Engine {
         match code {
             tray::EXITED => self.exited(value as u32),
             tray::FILES_CHANGED => tray::set_timer(RELOAD, RELOAD_MS), // again from the start with every change
+            tray::STEAM_STARTED => self.steam_started(value as i32),
             tray::DISPLAY_CHANGED => {
                 self.log("display-changed", &[self.state(), then("no mode of ours: nothing to do")]);
                 self.update_tray(); // HDR may have been switched by hand
@@ -448,13 +473,14 @@ impl Engine {
                 kv("profiled", false),
                 kv("exitWatched", watched),
                 kv("running", self.running.len()),
-                kv("steamPending", false),
+                kv("steamPending", self.steam.is_some()),
                 kv("graceRunning", self.grace.is_some()),
             ],
         );
 
         self.stop_grace();
-        let late = scan::late(age, self.note_launch(name));
+        self.end_steam_window(name);
+        let late = scan::late(age, self.note_launch(name, false)); // not late if Steam's Play switched before the game started
         let hdr = listed && self.switch_on(Some(name));
         if hdr && late && self.hinted.insert(name.to_string()) {
             let game = self.display_name(name);
@@ -493,11 +519,15 @@ impl Engine {
         self.update_tray();
     }
 
-    /// A game's process appeared: a new start gets every notice again. True if this process is the one Steam's Play
-    /// already switched for, which nothing is yet.
-    fn note_launch(&mut self, name: &str) -> bool {
-        let others = self.running.iter().filter(|r| r.name == name).count() as i32 - 1; // track has added this one already
-        let fresh = scan::new_launch(false, others);
+    /// A game's process appeared, or Steam is starting it: a new start gets every notice again. True if this process
+    /// is the one Steam's Play already switched for.
+    fn note_launch(&mut self, name: &str, from_steam: bool) -> bool {
+        let now = self.now_ms();
+        let steam_started_it = !from_steam
+            && (self.prelaunched.as_ref()).is_some_and(|(game, at)| ignore_case(game) == ignore_case(name) && now - at < STEAM_START_MS);
+        // track has added this one already
+        let others = self.running.iter().filter(|r| r.name == name).count() as i32 - i32::from(!from_steam);
+        let fresh = scan::new_launch(steam_started_it, others);
         if fresh {
             self.notices.launch(name);
             self.tries.clear_prefix(&format!("on|{name}|")); // HDR on its screen gets its tries again
@@ -506,8 +536,8 @@ impl Engine {
             "launch",
             &[
                 kv("game", name),
-                kv("from", "process"),
-                kv("steamStartedIt", false),
+                kv("from", if from_steam { "steam" } else { "process" }),
+                kv("steamStartedIt", steam_started_it),
                 kv("othersRunning", others),
                 then(if fresh {
                     "a new start: its notices are shown again if they come up"
@@ -516,13 +546,83 @@ impl Engine {
                 }),
             ],
         );
-        false
+        if from_steam {
+            self.prelaunched = Some((name.to_string(), now));
+        } else if steam_started_it {
+            self.prelaunched = None;
+        }
+        steam_started_it
     }
 
-    /// Starts the grace period if something this app switched is no longer needed.
+    /// Steam says Play was pressed: for a game from the list, the switch happens before the game even starts.
+    fn steam_started(&mut self, app_id: i32) {
+        let Some(label) = steam::label(&self.app.data, app_id, &self.app.guard) else {
+            let outcome = "no match (Steam has no installed app with this id)";
+            self.log("steam-running", &[kv("appId", app_id), then(outcome)]);
+            return;
+        };
+        // Why ==: the C# app compares the labels as they are, case and all.
+        let Some(name) = self.list.games.iter().find(|game| self.label_of(game) == label).cloned() else {
+            let outcome = "no match (no game on the lists has this label: it is caught by the process scan, if it is listed)";
+            self.log("steam-running", &[kv("appId", app_id), kv("label", &label), then(outcome)]);
+            return;
+        };
+        let listed = self.listed.contains(&name);
+        self.log(
+            "steam-running",
+            &[
+                kv("appId", app_id),
+                kv("label", &label),
+                kv("exe", &name),
+                kv("hdrListed", listed),
+                kv("profiled", false),
+                then("switching before the game starts"),
+            ],
+        );
+        self.stop_grace();
+        self.note_launch(&name, true);
+        let hdr = listed && self.switch_on(Some(&name));
+        tray::set_timer(STEAM, STEAM_WAIT_MS); // from the start; back to normal if the game doesn't show up within a minute
+        self.log(
+            "steam-prelaunch",
+            &[
+                kv("exe", &name),
+                kv("hdrSwitched", hdr),
+                kv("modeSwitched", false),
+                kv("ours", NOTHING),
+                then("waiting up to 60 s for the game's process"),
+            ],
+        );
+        self.steam = Some((name, label)); // only this game ends the wait (see end_steam_window)
+        self.update_tray();
+    }
+
+    /// A game was found running: Steam's wait ends if it is the game Steam is starting. Any other game leaves it
+    /// running, so what was switched for Steam's game goes back if that one never shows up.
+    fn end_steam_window(&mut self, name: &str) {
+        let Some((game, label)) = &self.steam else { return };
+        let ends = steam::ends_steam_window(Some(game), Some(label), name, Some(self.label_of(name)));
+        let outcome = if ends {
+            "ended (the game Steam was starting is running)"
+        } else {
+            "kept (another game than the one Steam is starting: still waiting for that one, up to 60 s after Play)"
+        };
+        self.log("steam-window", &[kv("steamGame", game), kv("found", name), then(outcome)]);
+        if ends {
+            self.stop_steam();
+        }
+    }
+
+    fn stop_steam(&mut self) {
+        tray::kill_timer(STEAM);
+        self.steam = None;
+    }
+
+    /// Starts the grace period if something this app switched is no longer needed by a running game, and Steam
+    /// isn't about to start one.
     fn start_grace(&mut self) {
         let hdr_running = self.hdr_running();
-        let needs_settling = !self.owned.is_empty() && !hdr_running;
+        let needs_settling = self.steam.is_none() && !self.owned.is_empty() && !hdr_running;
         if !needs_settling || self.grace.is_some() {
             if !self.owned.is_empty() {
                 // Something is switched, and stays: say why.
@@ -535,6 +635,8 @@ impl Engine {
                         kv("profiledRunning", false),
                         then(if needs_settling {
                             "already counting down"
+                        } else if self.steam.is_some() {
+                            "Steam is starting a game"
                         } else {
                             "still needed by a running game"
                         }),
@@ -825,7 +927,7 @@ impl Engine {
         if self.owned.is_empty() || !self.tries.any_left("off|") {
             return;
         }
-        let wanted = !self.paused && (self.hdr_running() || self.grace.is_some());
+        let wanted = !self.paused && (self.hdr_running() || self.grace.is_some() || self.steam.is_some());
         if wanted {
             return;
         }
@@ -972,6 +1074,7 @@ impl Engine {
         );
         if on {
             self.stop_grace();
+            self.stop_steam();
             self.all_to_sdr(false);
             tray::notify(&format!(
                 "Paused: HDR and resolutions stay as they are until you resume ({HOTKEY_TEXT})."
@@ -1026,16 +1129,22 @@ impl Engine {
         }
     }
 
+    /// The note the list has for a game ("Steam: Cyberpunk 2077"), or its name.
+    fn label_of<'a>(&'a self, name: &'a str) -> &'a str {
+        let label = self.list.labels.get(name).filter(|label| !label.is_empty());
+        label.map_or(name, String::as_str)
+    }
+
     /// "Dying Light: The Beast" (the launcher's name without "Steam: "), or "game.exe".
     fn display_name(&self, name: &str) -> String {
-        let label = self.list.labels.get(name).filter(|label| !label.is_empty());
-        let Some(label) = label.filter(|label| *label != name && *label != "added by hand") else {
+        let label = self.label_of(name);
+        if label == name || label == "added by hand" {
             return format!("{name}.exe");
-        };
+        }
         // Why: the C# app looks for ": " within the first ten UTF-16 units, where a launcher's name ends.
         match label.find(": ") {
             Some(colon) if (1..10).contains(&label[..colon].encode_utf16().count()) => label[colon + 2..].to_string(),
-            _ => label.clone(),
+            _ => label.to_string(),
         }
     }
 
@@ -1114,6 +1223,8 @@ impl Engine {
 
     /// Exit: SDR again, whatever is still running.
     pub fn exit(&mut self) {
+        #[cfg(windows)]
+        steam::stop();
         self.log(
             "exit",
             &[
@@ -1123,10 +1234,10 @@ impl Engine {
                 then("putting back whatever is still switched"),
             ],
         );
-        for timer in [SCAN, GRACE, RELOAD] {
+        for timer in [SCAN, GRACE, RELOAD, STEAM] {
             tray::kill_timer(timer);
         }
-        self.grace = None;
+        (self.grace, self.steam) = (None, None);
         for game in self.running.drain(..) {
             if let Some(watch) = game.watch {
                 watch.stop();
@@ -2524,5 +2635,502 @@ mod runs {
         assert_eq!(shown, SHOWN.with_borrow(Clone::clone));
         assert!(!rig.dir.join("error.log").exists() && !rig.dir.join("hdr.state").exists());
         assert!(!e.sync_due, "and the flyout isn't told of anything");
+    }
+
+    // ---- Steam's Play ----
+
+    const BEAST: &str = "dyinglightgame_thebeast_x64_rwdi.exe # Steam: Dying Light: The Beast";
+    const RUNS_CS2: &str =
+        "steam-running appId=730 label=\"Steam: Counter-Strike 2\" exe=cs2 hdrListed=yes profiled=no -> switching before the game starts";
+    const NEW_START: &str = "a new start: its notices are shown again if they come up";
+    const SAME_START: &str = "not a new start: notices already shown stay quiet";
+    const ON_1: &str = r"hdr-on game=cs2 display=\\.\DISPLAY1 inOurMode=no -> on";
+    const ALREADY_ON: &str = r"hdr-on game=cs2 display=\\.\DISPLAY1 -> skipped (HDR already on: not ours to switch back)";
+    const SETTLE_BACK: &str = "settle hdrBack=yes modeBack=no ours=- running=0 hdrRunning=no profiledRunning=no strayScaling=-1";
+    const STEAM_HOLDS: &str = "Steam is starting a game";
+
+    /// Steam, as far as the app looks at it: a folder with three installed apps, and the registry value that says
+    /// where it is. The registry is this check's own (data.rs).
+    fn install_steam(rig: &Rig) {
+        let apps = rig.dir.join("Steam").join("steamapps");
+        fs::create_dir_all(&apps).unwrap();
+        for (id, name) in [
+            (730, "Counter-Strike 2"),
+            (3008130, "Dying Light: The Beast"),
+            (10, "Not On The List"),
+        ] {
+            let text = format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"name\"\t\t\"{name}\"\n}}\n");
+            fs::write(apps.join(format!("appmanifest_{id}.acf")), text).unwrap();
+        }
+        let steam = rig.dir.join("Steam").display().to_string();
+        crate::data::registry::write_text(rig.app.data.steam_key, "SteamPath", &steam);
+    }
+
+    /// An engine with the list given, Steam installed and no game running.
+    fn with_steam(games: &[&str]) -> (Rig, Engine) {
+        let rig = setup(games, &[LG]);
+        install_steam(&rig);
+        run(&[]);
+        let engine = Engine::start(rig.app);
+        rig.lines();
+        (rig, engine)
+    }
+
+    /// Play was pressed in Steam: what the watcher's thread posts.
+    fn play(e: &mut Engine, app_id: isize) {
+        e.posted(tray::STEAM_STARTED, app_id);
+    }
+
+    #[test]
+    fn steams_play_switches_hdr_on_before_the_game_starts() {
+        let (rig, mut e) = with_steam(&[CS2, BEAST]);
+        play(&mut e, 730);
+        assert_eq!(
+            vec![
+                RUNS_CS2.to_string(),
+                format!("launch game=cs2 from=steam steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                ON_1.to_string(),
+                "steam-prelaunch exe=cs2 hdrSwitched=yes modeSwitched=no ours=- -> waiting up to 60 s for the game's process".to_string(),
+            ],
+            rig.lines(),
+            "the C# app's lines for Play, key for key"
+        );
+        assert_eq!(
+            (vec![true], Some("\\\\?\\DISPLAY#LG#1\r\n".to_string())),
+            (rig.hdr(), rig.state()),
+            "HDR is on with no process of the game anywhere, and written down as this app's"
+        );
+        assert_eq!(
+            (Some(60_000), None, Some(250)),
+            (timer(STEAM), timer(GRACE), timer(SCAN)),
+            "a minute for the game to appear; nothing counts down to SDR meanwhile"
+        );
+        assert_eq!(
+            (true, "HDR is on".to_string()),
+            rig.tip(),
+            "no game runs yet: the tooltip names none, as in the C# app"
+        );
+        assert_eq!(
+            Live {
+                hdr_supported: true,
+                hdr_on: true,
+                hdr_ours: true,
+                screen: Some("LG 27GR95QE".to_string()),
+                ..Default::default()
+            },
+            live(&e),
+            "and Live has no game either"
+        );
+        for _ in 0..8 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+        }
+        assert!(rig.lines().is_empty(), "waiting for the game writes nothing");
+        assert_eq!(vec![true], rig.hdr());
+
+        // The game's process appears, five seconds old by the time it is seen: not late, Play had switched already.
+        run(&[(4120, "cs2.exe", 5.0, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            vec![
+                "scan-detected pid=4120 exe=cs2 ageMs=5000 ageFrom=start-time scanEveryMs=250 hdrListed=yes profiled=no exitWatched=yes running=1 steamPending=yes graceRunning=no".to_string(),
+                "steam-window steamGame=cs2 found=cs2 -> ended (the game Steam was starting is running)".to_string(),
+                format!("launch game=cs2 from=process steamStartedIt=yes othersRunning=0 -> {SAME_START}"),
+                ALREADY_ON.to_string(),
+                r"tracked pid=4120 exe=cs2 hdrSwitched=no modeSwitched=no ours=- hdr=\\.\DISPLAY1:on:ours".to_string(),
+                "grace-skip ours=- hdrOwned=1 hdrRunning=yes profiledRunning=no -> still needed by a running game".to_string(),
+                format!("scan-rate everyMs=1000 was=250 gamesOnLists=2 running=1 paused=no -> {SLOW}"),
+            ],
+            rig.lines(),
+            "tracked as Steam's start: nothing switches twice, nothing is said"
+        );
+        assert_eq!((None, None), (timer(STEAM), timer(GRACE)), "the minute is called off");
+        assert!(said().is_empty(), "no 'restart the game': HDR was on before the game started");
+        assert_eq!((true, "HDR on – Counter-Strike 2".to_string()), rig.tip());
+        assert_eq!(Some("cs2"), live(&e).game.as_deref());
+        e.on_timer(STEAM); // a tick that was already on its way
+        assert!(
+            rig.lines().is_empty() && rig.hdr() == vec![true],
+            "a late tick of the minute does nothing"
+        );
+
+        // From here on it is a game like any other.
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        assert_eq!(vec!["game-exit", "grace-start"], names(&rig.lines()));
+        e.on_timer(GRACE);
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()));
+        rig.lines();
+
+        // Started again without Steam's Play: a start of its own, and late if it is found late.
+        run(&[(4200, "cs2.exe", 5.0, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            format!("launch game=cs2 from=process steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+            lines[1],
+            "Steam's start was used up by the process it started"
+        );
+        assert!(names(&lines).contains(&"late"), "{lines:?}");
+    }
+
+    #[test]
+    fn no_game_after_steams_play_settles_after_a_minute() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        play(&mut e, 730);
+        assert_eq!((vec![true], Some(STEAM_WAIT_MS)), (rig.hdr(), timer(STEAM)));
+        assert_eq!(60_000, STEAM_WAIT_MS, "a minute, as the C# app's steamTimeout");
+        rig.lines();
+
+        // Play again meanwhile (Steam marks it again): the minute starts again, nothing switches twice.
+        play(&mut e, 730);
+        assert_eq!(
+            vec![
+                RUNS_CS2.to_string(),
+                format!("launch game=cs2 from=steam steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                ALREADY_ON.to_string(),
+                "steam-prelaunch exe=cs2 hdrSwitched=no modeSwitched=no ours=- -> waiting up to 60 s for the game's process".to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!(
+            (1, Some(60_000)),
+            (e.owned.len(), timer(STEAM)),
+            "still this app's HDR, to be put back"
+        );
+
+        e.on_timer(STEAM);
+        assert_eq!(
+            vec![
+                "steam-timeout steamGame=cs2 running=0 -> the game Steam was starting didn't appear within 60 s of Play: settling",
+                SETTLE_BACK,
+                OFF_1,
+            ],
+            rig.lines(),
+            "no game came: settled at once, as the C# app does (the minute was the wait)"
+        );
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "SDR again");
+        assert_eq!(
+            (None, None, Some(250)),
+            (timer(STEAM), timer(GRACE), timer(SCAN)),
+            "only the scan ticks"
+        );
+        assert_eq!((false, "Waiting for a game".to_string()), rig.tip());
+        assert!(rig.app.owned.lock().unwrap().is_empty());
+        e.on_timer(STEAM);
+        assert!(rig.lines().is_empty(), "the minute ends once");
+
+        // The game turns up after all, inside the 90 s a process still counts as Steam's start: HDR for it now.
+        run(&[(4120, "cs2.exe", 1.0, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            vec!["scan-detected", "launch", "hdr-on", "tracked", "grace-skip", "scan-rate"],
+            names(&lines),
+            "no steam-window line: the minute was over"
+        );
+        assert!(lines[0].ends_with("running=1 steamPending=no graceRunning=no"), "{}", lines[0]);
+        assert_eq!(
+            format!("launch game=cs2 from=process steamStartedIt=yes othersRunning=0 -> {SAME_START}"),
+            lines[1]
+        );
+        assert_eq!((ON_1, vec![true]), (lines[2].as_str(), rig.hdr()));
+    }
+
+    #[test]
+    fn steams_start_is_forgotten_after_ninety_seconds() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        play(&mut e, 730);
+        e.on_timer(STEAM);
+        e.prelaunched = e.prelaunched.take().map(|(game, at)| (game, at - STEAM_START_MS));
+        rig.lines();
+        run(&[(4120, "cs2.exe", 1.0, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            format!("launch game=cs2 from=process steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+            rig.lines()[1],
+            "a process this long after Play is a start of its own"
+        );
+    }
+
+    #[test]
+    fn another_game_leaves_steams_wait_running() {
+        let (rig, mut e) = with_steam(&[CS2, "eldenring.exe"]);
+        play(&mut e, 730);
+        rig.lines();
+
+        run(&[(7, "eldenring.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            vec![
+                "scan-detected",
+                "steam-window",
+                "launch",
+                "hdr-on",
+                "tracked",
+                "grace-skip",
+                "scan-rate"
+            ],
+            names(&lines)
+        );
+        assert!(lines[0].ends_with("running=1 steamPending=yes graceRunning=no"), "{}", lines[0]);
+        assert_eq!(
+            "steam-window steamGame=cs2 found=eldenring -> kept (another game than the one Steam is starting: still waiting for that one, up to 60 s after Play)",
+            lines[1]
+        );
+        assert_eq!(
+            format!("launch game=eldenring from=process steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+            lines[2],
+            "its own start, not Steam's"
+        );
+        assert_eq!(
+            format!("grace-skip ours=- hdrOwned=1 hdrRunning=yes profiledRunning=no -> {STEAM_HOLDS}"),
+            lines[5]
+        );
+        assert_eq!(Some(60_000), timer(STEAM), "the minute for Steam's game runs on");
+
+        // It closes again: HDR stays for the game Steam is starting, with no countdown.
+        run(&[]);
+        e.posted(tray::EXITED, 7);
+        assert_eq!(
+            vec![
+                "game-exit pid=7 exe=eldenring running=0 hdrRunning=no profiledRunning=no ours=-".to_string(),
+                format!("grace-skip ours=- hdrOwned=1 hdrRunning=no profiledRunning=no -> {STEAM_HOLDS}"),
+            ],
+            rig.lines()
+        );
+        assert_eq!((None, vec![true]), (timer(GRACE), rig.hdr()));
+
+        // Steam's game never shows up: what was switched for it goes back.
+        e.on_timer(STEAM);
+        assert_eq!(vec!["steam-timeout", "settle", "hdr-off"], names(&rig.lines()));
+        assert_eq!(vec![false], rig.hdr());
+
+        // The minute ends while the other game still runs: HDR stays for that one.
+        play(&mut e, 730);
+        run(&[(8, "eldenring.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        rig.lines();
+        e.on_timer(STEAM);
+        assert_eq!(
+            vec![
+                "steam-timeout steamGame=cs2 running=1 -> the game Steam was starting didn't appear within 60 s of Play: settling",
+                "settle hdrBack=no modeBack=no ours=- running=1 hdrRunning=yes profiledRunning=no strayScaling=-1",
+            ],
+            rig.lines()
+        );
+        assert_eq!(vec![true], rig.hdr());
+    }
+
+    #[test]
+    fn another_exe_of_steams_game_ends_the_wait() {
+        let (rig, mut e) = with_steam(&[CS2, "cs2-launcher.exe # Steam: Counter-Strike 2"]);
+        play(&mut e, 730);
+        assert_eq!(RUNS_CS2, rig.lines()[0], "of two games with the label, the first on the list");
+        run(&[(9, "cs2-launcher.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert_eq!(
+            "steam-window steamGame=cs2 found=cs2-launcher -> ended (the game Steam was starting is running)",
+            rig.lines()[1]
+        );
+        assert_eq!(None, timer(STEAM));
+    }
+
+    #[test]
+    fn an_app_that_is_no_game_on_the_list_switches_nothing() {
+        let (rig, mut e) = with_steam(&[
+            CS2,
+            "-dyinglightgame_thebeast_x64_rwdi.exe # Steam: Dying Light: The Beast",
+            "lower.exe # steam: not on the list",
+        ]);
+        for app_id in [4, 10, 3008130, -1, 0] {
+            play(&mut e, app_id);
+        }
+        const NOT_LISTED: &str = "no match (no game on the lists has this label: it is caught by the process scan, if it is listed)";
+        const NOT_INSTALLED: &str = "no match (Steam has no installed app with this id)";
+        assert_eq!(
+            vec![
+                format!("steam-running appId=4 -> {NOT_INSTALLED}"),
+                format!("steam-running appId=10 label=\"Steam: Not On The List\" -> {NOT_LISTED}"),
+                format!("steam-running appId=3008130 label=\"Steam: Dying Light: The Beast\" -> {NOT_LISTED}"),
+                format!("steam-running appId=-1 -> {NOT_INSTALLED}"),
+                format!("steam-running appId=0 -> {NOT_INSTALLED}"),
+            ],
+            rig.lines(),
+            "not installed; not on the list (labels are compared as they are); on the never list"
+        );
+        assert_eq!(
+            (vec![false], None, None),
+            (rig.hdr(), timer(STEAM), rig.state()),
+            "nothing switches"
+        );
+        assert!(e.steam.is_none() && e.prelaunched.is_none() && said().is_empty());
+
+        // Steam's folder is gone, or Steam was never installed: every id is unknown, and nothing fails.
+        fs::remove_dir_all(rig.dir.join("Steam")).unwrap();
+        play(&mut e, 730);
+        crate::data::registry::write_text(rig.app.data.steam_key, "SteamPath", "");
+        play(&mut e, 730);
+        assert_eq!(vec![format!("steam-running appId=730 -> {NOT_INSTALLED}"); 2], rig.lines());
+        assert!(!rig.dir.join("error.log").exists());
+    }
+
+    #[test]
+    fn steams_play_inside_the_wait_before_sdr_keeps_hdr_on() {
+        let (rig, mut e) = with_steam(&[CS2, "eldenring.exe"]);
+        run(&[(7, "eldenring.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        run(&[]);
+        e.posted(tray::EXITED, 7);
+        assert_eq!(Some(3000), timer(GRACE), "counting down to SDR");
+        rig.lines();
+
+        play(&mut e, 730);
+        assert_eq!(vec!["steam-running", "launch", "hdr-on", "steam-prelaunch"], names(&rig.lines()));
+        assert_eq!(
+            (None, Some(60_000), vec![true]),
+            (timer(GRACE), timer(STEAM), rig.hdr()),
+            "the countdown is off: HDR stays on for the game Steam is starting"
+        );
+        assert_eq!(None, live(&e).grace_left_ms);
+        e.on_timer(STEAM);
+        assert_eq!(
+            vec![false],
+            rig.hdr(),
+            "and goes back if it never comes: it was this app's from the game before"
+        );
+    }
+
+    #[test]
+    fn paused_steams_play_switches_nothing() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        e.set_paused(true);
+        rig.lines();
+        play(&mut e, 730);
+        assert_eq!(
+            vec![
+                RUNS_CS2.to_string(),
+                format!("launch game=cs2 from=steam steamStartedIt=no othersRunning=0 -> {NEW_START}"),
+                "hdr-on game=cs2 -> skipped (paused)".to_string(),
+                "steam-prelaunch exe=cs2 hdrSwitched=no modeSwitched=no ours=- -> waiting up to 60 s for the game's process".to_string(),
+            ],
+            rig.lines()
+        );
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()), "paused: Play switches nothing");
+        assert_eq!(
+            Some(60_000),
+            timer(STEAM),
+            "the wait for the game runs all the same, as in the C# app"
+        );
+
+        // Resumed while Steam is still starting the game: no game runs, so nothing switches until its process is there.
+        e.set_paused(false);
+        assert_eq!(
+            vec!["resume ours=- hdrOwned=0 running=0 -> switching again for the games that run"],
+            rig.lines()
+        );
+        assert_eq!((vec![false], Some(60_000)), (rig.hdr(), timer(STEAM)));
+        run(&[(4120, "cs2.exe", 0.3, None)]);
+        e.on_timer(SCAN);
+        let lines = rig.lines();
+        assert_eq!(
+            "steam-window steamGame=cs2 found=cs2 -> ended (the game Steam was starting is running)",
+            lines[1]
+        );
+        assert_eq!((ON_1, vec![true]), (lines[3].as_str(), rig.hdr()), "HDR comes with the process");
+        said();
+
+        // Paused while Steam is starting a game: HDR back at once, and the wait is over.
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        play(&mut e, 730);
+        assert_eq!((None, Some(60_000), vec![true]), (timer(GRACE), timer(STEAM), rig.hdr()));
+        rig.lines();
+        e.set_paused(true);
+        assert_eq!(
+            vec![
+                "pause ours=- hdrOwned=1 running=0 -> everything this app switched goes back now",
+                OFF_1
+            ],
+            rig.lines()
+        );
+        assert_eq!((None, vec![false]), (timer(STEAM), rig.hdr()));
+        e.on_timer(STEAM);
+        e.set_paused(false);
+        assert_eq!(
+            vec!["resume"],
+            names(&rig.lines()),
+            "no timeout line, and resuming switches nothing"
+        );
+        assert_eq!(vec![false], rig.hdr());
+    }
+
+    #[test]
+    fn hdr_that_wont_go_off_is_left_alone_while_steam_starts_a_game() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        fs::write(rig.dir.join("displays.fake"), format!("{LG} on refuse")).unwrap();
+        run(&[]);
+        e.posted(tray::EXITED, 4120);
+        e.on_timer(GRACE);
+        assert!(
+            rig.lines().last().unwrap().contains("try=1/3 -> FAILED"),
+            "Windows refused: the scan would try again"
+        );
+
+        play(&mut e, 730);
+        rig.lines();
+        for _ in 0..3 {
+            e.last_chores = -1;
+            e.on_timer(SCAN);
+        }
+        assert!(
+            !rig.lines().iter().any(|line| line.starts_with("hdr-off")),
+            "Steam is starting a game that wants HDR: the scan leaves it on"
+        );
+        e.on_timer(STEAM);
+        assert_eq!(
+            vec!["steam-timeout", "settle", "hdr-off"],
+            names(&rig.lines()),
+            "and it is tried again when that is over"
+        );
+    }
+
+    #[test]
+    fn exit_puts_back_hdr_that_steams_play_switched() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        play(&mut e, 730);
+        rig.lines();
+        e.exit();
+        assert_eq!(
+            vec![
+                "exit ours=- hdrOwned=1 running=0 -> putting back whatever is still switched",
+                SETTLE_BACK,
+                OFF_1,
+            ],
+            rig.lines()
+        );
+        assert_eq!((vec![false], None), (rig.hdr(), rig.state()));
+        assert!(
+            TIMERS.with_borrow(|timers| timers.is_empty()),
+            "no timer is left ticking, the minute included"
+        );
+    }
+
+    #[test]
+    fn a_dying_thread_puts_back_hdr_that_steams_play_switched() {
+        let (rig, mut e) = with_steam(&[CS2]);
+        play(&mut e, 730);
+        rig.lines();
+        let app = rig.app;
+        std::thread::spawn(move || put_back(app)).join().unwrap(); // what last_chance does
+        assert_eq!(vec![OFF_1], rig.lines());
+        assert_eq!(
+            (vec![false], None),
+            (rig.hdr(), rig.state()),
+            "SDR again with no game ever having run"
+        );
     }
 }
