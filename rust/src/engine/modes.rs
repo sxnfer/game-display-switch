@@ -145,7 +145,7 @@ fn revert_mode(app: &App, r: &Held, owned: &[Display], cds: &mut i32) -> bool {
 /// desktop isn't at its saved mode, the driver refused, or the setting can't be read now.
 fn restore_scaling_at(app: &App, gdi: &str, back: i32) -> bool {
     let data = &app.data;
-    let set = if back < 0 { -1 } else { nvidia::scaling(gdi) };
+    let set = if back < 0 { -1 } else { nvidia::scaling(data, gdi) };
     let at_saved = back >= 0 && resolution::at_saved(data, gdi);
     let what = restore_scaling(set, back, at_saved);
     let log = |pieces: &[String]| app.log.write("scaling-restore", pieces);
@@ -164,11 +164,11 @@ fn restore_scaling_at(app: &App, gdi: &str, back: i32) -> bool {
             ]);
             return false;
         }
-        Restore::PutBack if nvidia::set_scaling(gdi, back) => {
+        Restore::PutBack if nvidia::set_scaling(data, gdi, back) => {
             log(&[
                 kv("display", gdi),
                 kv("before", &nvidia_name(set)),
-                kv("after", &nvidia_name(nvidia::scaling(gdi))),
+                kv("after", &nvidia_name(nvidia::scaling(data, gdi))),
                 then(&format!("put back to {}", nvidia_name(back))),
             ]);
             return false;
@@ -257,17 +257,16 @@ impl Engine {
 
     /// A display's id from its GDI name; the GDI name itself if no display has it now.
     fn display_id_of(&self, gdi: &str) -> String {
-        hdr::all(&self.app.data)
-            .iter()
-            .find(|d| d.gdi == gdi)
-            .map_or(gdi.to_string(), Display::id)
+        let display = hdr::all(&self.app.data).into_iter().find(|d| d.gdi == gdi);
+        display.map_or(gdi.to_string(), |d| hdr::identified(&self.app.data, d).id())
     }
 
     /// The GDI name the display with this id (or GDI name) has now; None if it isn't connected.
     fn gdi_of(&self, id: &str) -> Option<String> {
-        hdr::all(&self.app.data)
+        let data = &self.app.data;
+        hdr::all(data)
             .into_iter()
-            .find(|d| d.is(id))
+            .find(|d| d.is(id) || hdr::identified(data, d.clone()).is(id))
             .map(|d| d.gdi)
             .filter(|gdi| !gdi.is_empty())
     }
@@ -795,7 +794,7 @@ impl Engine {
     /// centred too. The setting to put back afterwards, or -1 if nothing was changed: no NVIDIA driver, it already
     /// centres, or the desktop isn't at its saved mode.
     fn take_scaling(&mut self, gdi: &str) -> i32 {
-        let s = nvidia::scaling(gdi);
+        let s = nvidia::scaling(&self.app.data, gdi);
         self.last_take = Take::Unreadable;
         if s < 0 {
             let outcome = "not taken (the setting couldn't be read: no NVIDIA driver, another GPU's display, or the driver answered with an error) – a game in exclusive fullscreen is scaled as the driver is set";
@@ -854,8 +853,8 @@ impl Engine {
             );
             return -1;
         }
-        let set = nvidia::set_scaling(gdi, nvidia::NO_SCALING);
-        let after = nvidia::scaling(gdi); // read back: the driver saying yes isn't the setting being there
+        let set = nvidia::set_scaling(&self.app.data, gdi, nvidia::NO_SCALING);
+        let after = nvidia::scaling(&self.app.data, gdi); // read back: the driver saying yes isn't the setting being there
         self.last_take = took(set, after);
         let outcome = match self.last_take {
             Take::Taken => "taken (No scaling until the game closes)".to_string(),
@@ -1075,7 +1074,7 @@ impl Engine {
                 kv("before", before),
                 kv("after", after),
                 kv("now", self.current(&gdi)),
-                kv("nvidia", &nvidia_name(nvidia::scaling(&gdi))),
+                kv("nvidia", &nvidia_name(nvidia::scaling(&self.app.data, &gdi))),
                 then(outcome),
             ],
         );
@@ -1323,7 +1322,7 @@ impl Engine {
         if back < 0 {
             return "not-ours".to_string();
         }
-        let now = nvidia::scaling(&gdi);
+        let now = nvidia::scaling(&self.app.data, &gdi);
         if now < 0 {
             return nvidia_name(now);
         }
@@ -1334,8 +1333,8 @@ impl Engine {
         if !resolution::at_saved(&self.app.data, &gdi) {
             return format!("reset-to:{},not-retaken(not-at-saved-mode)", nvidia_name(now));
         }
-        let set = nvidia::set_scaling(&gdi, nvidia::NO_SCALING);
-        let after = nvidia::scaling(&gdi);
+        let set = nvidia::set_scaling(&self.app.data, &gdi, nvidia::NO_SCALING);
+        let after = nvidia::scaling(&self.app.data, &gdi);
         let t = took(set, after);
         let how = if resolution::changed(t) {
             ",retaken:"
@@ -1827,7 +1826,7 @@ impl Engine {
         d.current = resolution::current(data, &d.gdi);
         d.inches = resolution::inches(data, &d.gdi);
         d.modes = resolution::modes(data, &d.gdi);
-        d.nvidia = nvidia::scaling(&d.gdi) >= 0;
+        d.nvidia = nvidia::scaling(data, &d.gdi) >= 0;
     }
 
     /// The display the competitive mode is on, as the flyout names its monitor.
