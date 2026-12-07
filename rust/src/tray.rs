@@ -1,10 +1,13 @@
-//! The tray icon: the app's mark, its tooltip and notifications, and until the flyout is ported a one-item menu,
-//! Exit. Its hidden window is also where the engine's timers tick and where Windows and other threads leave word
-//! for it. The icon's pixels and the tooltip's text are plain code; the window is Windows' own business.
+//! The tray icon: the app's mark, its tooltip and notifications. A click of either button opens or closes the
+//! flyout, as in the C# app (Exit is in the flyout's Settings). Its hidden window is also where the engine's timers
+//! tick and where Windows and other threads leave word for it, and its message loop is the UI thread's only one:
+//! the flyout's window is served by it too. The icon's pixels and the tooltip's text are plain code; the window is
+//! Windows' own business.
 
-/// Amber means HDR everywhere; grey is SDR. (red, green, blue)
-const AMBER: [u8; 3] = [255, 170, 0];
-const GREY: [u8; 3] = [142, 142, 147];
+use crate::ui::colour::{AMBER, GREY};
+
+/// The pause shortcut, as the app writes it.
+pub const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
 
 /// The icon at `size` pixels a side, top row first, four bytes a pixel: blue, green, red, alpha (not multiplied
 /// in). The mark is a rounded square with an H on it, amber with a black H while HDR is on, grey with a white H in
@@ -16,6 +19,7 @@ const GREY: [u8; 3] = [142, 142, 147];
 /// the shape covers, which is close to GDI+'s smoothing but not the same numbers.
 pub fn icon_pixels(size: usize, on: bool) -> Vec<u8> {
     let (fill, bars) = if on { (AMBER, [0, 0, 0]) } else { (GREY, [255, 255, 255]) };
+    let fill = [fill.r, fill.g, fill.b];
     let side = size as f64;
     let reach = (side * 0.3 * 1.28).min(side / 2.0); // where a corner's curve starts, measured from the corner
     let handle = reach * 0.2766;
@@ -87,7 +91,7 @@ pub fn icon_mask(pixels: &[u8], size: usize) -> Vec<u8> {
 // Why: the C# app cuts the text at 63 UTF-16 units (62 and "…"), the limit of .NET's NotifyIcon.Text. Here a
 // character outside the BMP is never cut in half.
 pub fn tooltip(version: &str, status: &str) -> String {
-    let text = format!("Display Switch {version}\n{status}");
+    let text = format!("{} {version}\n{status}", crate::NAME);
     if text.encode_utf16().count() <= 63 {
         return text;
     }
@@ -117,9 +121,19 @@ pub const SESSION: usize = 5;
 pub const STEAM_STARTED: usize = 6;
 /// The game scan's thread is done: what it found is to be merged.
 pub const SCANNED: usize = 7;
+/// The look for an update is done: what it found is to be offered.
+pub const UPDATE_CHECKED: usize = 8;
+/// The update was downloaded and is being checked.
+pub const UPDATE_VERIFYING: usize = 9;
+/// The update's download and check are done.
+pub const UPDATE_DOWNLOADED: usize = 10;
+
+/// `--open`'s timer: the flyout opens half a second after the start. Not one of the engine's (engine.rs has 1-11).
+pub const OPEN: usize = 12;
+pub const OPEN_MS: u32 = 500;
 
 #[cfg(windows)]
-pub use win::{create, kill_timer, notify, post, register_hotkey, remove_icon, run, set_timer, show};
+pub use win::{close, create, kill_timer, notify, post, register_hotkey, remove_icon, run, set_timer, show};
 
 #[cfg(windows)]
 mod win {
@@ -129,8 +143,8 @@ mod win {
     use std::sync::{Mutex, PoisonError};
 
     use crate::engine;
-    use windows::core::w;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_H};
@@ -138,10 +152,9 @@ mod win {
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-        GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-        TrackPopupMenu, HICON, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+        CreateIcon, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, PostMessageW,
+        RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON, MSG, SM_CXSMICON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
         WM_WTSSESSION_CHANGE, WNDCLASSW,
     };
 
@@ -150,7 +163,6 @@ mod win {
     /// `post`'s message: one of the codes above, and its value.
     const POSTED: u32 = WM_APP + 2;
     const ICON_ID: u32 = 1;
-    const EXIT: usize = 1;
     const HOTKEY_ID: i32 = 1;
 
     // The window and its icons, for the calls that come from elsewhere: last_chance on any thread, and Explorer
@@ -161,6 +173,7 @@ mod win {
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TEST_PANIC: AtomicU32 = AtomicU32::new(0);
     static TEST_COMMAND: AtomicU32 = AtomicU32::new(0);
+    static TEST_TOGGLE: AtomicU32 = AtomicU32::new(0);
     // What the icon shows now: for the icon put back when Explorer starts again, and so only a change is sent on.
     static HDR_ON: AtomicBool = AtomicBool::new(false);
     static TIP: Mutex<String> = Mutex::new(String::new());
@@ -185,6 +198,7 @@ mod win {
             if app.data.test {
                 TEST_PANIC.store(RegisterWindowMessageW(w!("HdrSwitch.TestPanic")), Relaxed);
                 TEST_COMMAND.store(RegisterWindowMessageW(w!("HdrSwitch.TestCommand")), Relaxed);
+                TEST_TOGGLE.store(RegisterWindowMessageW(w!("HdrSwitch.TestToggle")), Relaxed);
             }
             // A top-level window that is never shown, not a message-only one: only top-level windows are told that
             // the taskbar was created, that the display changed and that the session is ending.
@@ -192,7 +206,7 @@ mod win {
             let window = CreateWindowExW(
                 ex_style,
                 w!("HdrSwitch.Tray"),
-                w!("Display Switch"),
+                &HSTRING::from(crate::NAME),
                 style,
                 0,
                 0,
@@ -287,7 +301,7 @@ mod win {
         data.uFlags |= NIF_INFO;
         data.dwInfoFlags = NIIF_NONE;
         data.Anonymous.uTimeout = 3000;
-        put(&mut data.szInfoTitle, "Display Switch");
+        put(&mut data.szInfoTitle, crate::NAME);
         put(&mut data.szInfo, text);
         // SAFETY: the struct is whole and lives for the call. Without a tray there is nobody to tell.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
@@ -310,20 +324,30 @@ mod win {
         let _ = unsafe { PostMessageW(Some(window()), POSTED, WPARAM(code), LPARAM(value)) };
     }
 
+    /// Asks the app to exit, as Windows' WM_CLOSE: from inside a piece of the engine's work, which exit needs done.
+    pub fn close() {
+        // SAFETY: posting takes plain numbers.
+        let _ = unsafe { PostMessageW(Some(window()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
     /// Ctrl+Alt+H pauses and resumes. False if another program has the combination already.
     pub fn register_hotkey() -> bool {
         // SAFETY: the window is this thread's; Windows takes the registration away again when the window goes.
         unsafe { RegisterHotKey(Some(window()), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_H.0)) }.is_ok()
     }
 
-    /// Hands out messages until the app exits.
+    /// Hands out messages until the app exits: the tray's and the flyout's, which both live on this thread.
     pub fn run() {
         let mut message = MSG::default();
         // GetMessageW answers 0 for WM_QUIT and -1 for an error; either ends the loop.
         // SAFETY: `message` is a whole MSG for GetMessageW to fill in.
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-            // SAFETY: `message` is the one GetMessageW just filled in.
-            unsafe { DispatchMessageW(&message) };
+            // SAFETY: `message` is the one GetMessageW just filled in. TranslateMessage makes the WM_CHAR that typing
+            // into the flyout's search needs.
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
 
@@ -338,6 +362,10 @@ mod win {
             // WM_QUERYENDSESSION is left to Windows, which answers yes: another app may still cancel the shutdown.
             // Once the session does end, the process is killed soon after this returns: everything goes back now.
             WM_ENDSESSION if wparam.0 != 0 => crate::exit(),
+            WM_TIMER if wparam.0 == super::OPEN => {
+                kill_timer(super::OPEN);
+                crate::ui::toggle();
+            }
             WM_TIMER => {
                 engine::with(|e| e.on_timer(wparam.0));
             }
@@ -359,8 +387,8 @@ mod win {
                 // SAFETY: the arguments are the ones Windows gave this window procedure.
                 return unsafe { DefWindowProcW(window, message, wparam, lparam) };
             }
-            FROM_ICON if lparam.0 as u32 == WM_LBUTTONUP => crate::flyout_toggle(),
-            FROM_ICON if lparam.0 as u32 == WM_RBUTTONUP => menu(window),
+            // Either button, as the C# app's MouseUp.
+            FROM_ICON if matches!(lparam.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => crate::ui::toggle(),
             // Explorer started again: the tray is new and has no icons in it.
             _ if message == TASKBAR_CREATED.load(Relaxed) && message != 0 => add_icon(),
             // For the end-to-end tests, and only in a test run: an error where the app must carry on (0), or on
@@ -371,40 +399,21 @@ mod win {
                     std::thread::spawn(|| panic!("a test's error on another thread"));
                 }
             },
-            // Also only in a test run: what the flyout will do, without a flyout (see engine::test_command).
+            // Also only in a test run: a command as the flyout sends it (see engine::test_command), and a click on
+            // the tray icon.
             _ if message == TEST_COMMAND.load(Relaxed) && message != 0 => engine::test_command(crate::app(), wparam.0, lparam.0),
+            _ if message == TEST_TOGGLE.load(Relaxed) && message != 0 => crate::ui::toggle(),
             // SAFETY: the arguments are the ones Windows gave this window procedure.
             _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
         LRESULT(0)
-    }
-
-    /// The right-click menu: Exit. It goes when the flyout arrives.
-    fn menu(window: HWND) {
-        // SAFETY: the menu is made, used and destroyed here; `at` outlives GetCursorPos; `window` is this thread's.
-        let chosen = unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("Exit"));
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
-            // A tray menu only closes on a click elsewhere if its window is the foreground one, and only lets go
-            // of the mouse afterwards if another message follows: both from Microsoft's notes on TrackPopupMenu.
-            let _ = SetForegroundWindow(window);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, window, None);
-            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            chosen
-        };
-        if chosen.0 as usize == EXIT {
-            crate::exit();
-        }
     }
 }
 
 // ---- elsewhere than Windows: what the engine asked the tray for, kept for the checks to look at ----
 
 #[cfg(not(windows))]
-pub use sim::{kill_timer, notify, post, register_hotkey, set_timer, show};
+pub use sim::{close, kill_timer, notify, post, register_hotkey, remove_icon, set_timer, show};
 
 #[cfg(not(windows))]
 pub mod sim {
@@ -419,6 +428,17 @@ pub mod sim {
         pub static TIMERS: RefCell<BTreeMap<usize, u32>> = RefCell::default();
         /// Another program has Ctrl+Alt+H.
         pub static HOTKEY_TAKEN: Cell<bool> = const { Cell::new(false) };
+        /// The app was asked to exit (`close`), and the icon was taken away (`remove_icon`).
+        pub static CLOSED: Cell<bool> = const { Cell::new(false) };
+        pub static REMOVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn close() {
+        CLOSED.set(true);
+    }
+
+    pub fn remove_icon() {
+        REMOVED.set(true);
     }
 
     pub fn show(on: bool, tip: &str) {

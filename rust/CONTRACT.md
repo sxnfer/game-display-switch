@@ -35,8 +35,8 @@ pub fn ui::render(args: &[String]) -> i32;    // `--render-flyout`: draws made-u
 
 - The engine calls `ui::sync()` wherever the C# engine calls `flyout.Sync()` (the end of `UpdateTray`, each update
   step, a merged scan). It carries nothing; the flyout calls `snapshot`.
-- Until the two tracks are joined, the engine calls two empty functions in `main.rs`, `flyout_toggle()` and
-  `flyout_sync()`; the join slice makes them call `ui::toggle()` and `ui::sync()`.
+- The tray icon's window calls `ui::toggle()` on a click of either button, on `--open` (half a second after the
+  start, as the C# app) and, in a test run, on the registered message `HdrSwitch.TestToggle`.
 - The tray icon, its tooltip, Windows notifications, the "already running" box, the pause hotkey: the engine's.
 - The flyout's window, drawing, input, keyboard, accessibility, animation, theme, where it sits on screen, opening
   Notepad, Explorer or the switch log (it gets the paths in `AppInfo` and looks at the log file itself), and trimming
@@ -115,6 +115,9 @@ pub struct Live {
     pub active: Option<ActiveMode>, // the competitive mode set right now
     pub scaling_stray: bool,        // an NVIDIA "No scaling" from before is still to be put back
     pub recorder: Option<String>,   // the shown name of the recorder that runs ("OBS Studio")
+    /// Steam's Play was pressed for a game on the lists, and its process is yet to appear (up to a minute): an
+    /// update waits, as while a game runs (`UpdateMustWait`).
+    pub steam_starting: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

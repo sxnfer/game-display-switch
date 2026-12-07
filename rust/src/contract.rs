@@ -1,8 +1,6 @@
 //! The contract between the engine and the flyout (rust/CONTRACT.md): the one value the flyout reads, the commands
 //! it sends, and the plain functions both sides share. A change here goes through the lead orchestrator.
 
-#![allow(dead_code)] // until the engine and the flyout use it
-
 // The engine gives the flyout these three functions (plain `fn` pointers to free functions) when it starts it.
 pub struct Host {
     /// Everything the flyout shows, read afresh. Called when the flyout opens, after every command it sends, and on
@@ -84,6 +82,9 @@ pub struct Live {
     pub active: Option<ActiveMode>, // the competitive mode set right now
     pub scaling_stray: bool,        // an NVIDIA "No scaling" from before is still to be put back
     pub recorder: Option<String>,   // the shown name of the recorder that runs ("OBS Studio")
+    /// Steam's Play was pressed for a game on the lists, and its process is yet to appear (up to a minute): an
+    /// update waits, as while a game runs (`UpdateMustWait`).
+    pub steam_starting: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
