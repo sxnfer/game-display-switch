@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::games::{library, library_shown, slider_level, step_brightness};
-use super::layout::{build, Action, Align, Bg, Draw, Font, Item, Layout, Look, Metrics, Sub, View};
+use super::layout::{build, Action, Align, Bg, Draw, Font, Item, Layout, Look, Metrics, Role, Sub, View};
+use super::layout::{FOCUSABLE, FOCUSED, OFFSCREEN};
 use super::live::{live_state, next_tab, opens_on, Tab};
 use super::motion::{self, Spring};
 use super::panel::{flyout_corner, flyout_key_action, wheel_pixels, wheel_step, FlyoutKey, FlyoutTrail, Rect};
@@ -16,6 +17,53 @@ use crate::contract::{Command, Host, Snapshot};
 
 /// How wide and high a text is in a font, on one line or wrapped into a width (`layout::Metrics::measure`).
 pub type Measure = Box<dyn Fn(&str, Font, i32) -> (i32, i32)>;
+
+/// The WinEvents the flyout raises for screen readers (oleacc's EVENT_OBJECT_*), where the C# flyout calls
+/// `AccessibilityNotifyClients`.
+pub const EVENT_FOCUS: u32 = 0x8005;
+pub const EVENT_STATECHANGE: u32 = 0x800A;
+pub const EVENT_NAMECHANGE: u32 = 0x800C;
+pub const EVENT_VALUECHANGE: u32 = 0x800E;
+
+/// The constant's name, for the trace.
+pub fn event_name(event: u32) -> &'static str {
+    match event {
+        EVENT_FOCUS => "EVENT_OBJECT_FOCUS",
+        EVENT_STATECHANGE => "EVENT_OBJECT_STATECHANGE",
+        EVENT_NAMECHANGE => "EVENT_OBJECT_NAMECHANGE",
+        _ => "EVENT_OBJECT_VALUECHANGE",
+    }
+}
+
+/// accSelect's flags (SELFLAG_*).
+pub const TAKE_FOCUS: u32 = 1;
+pub const TAKE_SELECTION: u32 = 2;
+
+/// accNavigate's directions to the first and last child (NAVDIR_*).
+pub const FIRST_CHILD: u32 = 7;
+pub const LAST_CHILD: u32 = 8;
+
+/// What a screen reader gets for one child of the flyout's accessible object, as the C# `ItemAccess` says it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Child {
+    pub key: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub value: Option<String>,
+    pub role: u32,
+    pub state: u32,
+    pub default_action: Option<&'static str>,
+    pub screen: Rect, // where it is on the screen, in pixels
+}
+
+/// What a screen reader asked of a child, taken at its call and done afterwards from the window's queue, never
+/// inside the call (the C# `BeginInvoke`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asked {
+    /// The child's click as it was when asked, and the child's key.
+    Click(Action, String),
+    Focus(String),
+}
 
 /// The keys the flyout handles itself (`ProcessDialogKey`, `OnKeyDown`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +191,8 @@ pub struct Flyout {
     /// How many times it was laid out: the window writes the items again when this moves.
     pub rebuilds: u64,
     traced_scroll: i32, // the scroll the trace last showed: a scroll that settles elsewhere is written down
+    /// WinEvents to raise (event, child id), for the window to take once the state is free.
+    pub events: Vec<(u32, i32)>,
 }
 
 impl Flyout {
@@ -205,6 +255,7 @@ impl Flyout {
             trace: Vec::new(),
             rebuilds: 0,
             traced_scroll: 0,
+            events: Vec::new(),
         }
     }
 
@@ -413,6 +464,13 @@ impl Flyout {
             measure: &*self.measure,
         };
         let layout = build(&self.snap, &self.view, &self.programs, &metrics);
+        // What a screen reader was told last, by key, for `tell`.
+        let before: HashMap<String, Said> = self
+            .layout
+            .items
+            .iter()
+            .filter_map(|it| Some((it.key.clone()?, said(it))))
+            .collect();
         self.layout = layout;
         let max = f64::from(self.layout.scroll_max);
         if self.scroll_to.target > max {
@@ -504,6 +562,7 @@ impl Flyout {
         } else if focus.is_none() && self.focus.is_some() && self.keyboard {
             self.move_focus(0, false); // its control went: start at the top
         }
+        self.tell(&before);
         self.hover = if self.visible { self.hit(self.mouse) } else { None };
         self.aim();
 
@@ -717,6 +776,7 @@ impl Flyout {
         self.keyboard = true;
         self.scroll_into(i);
         self.trace.push(format!("focus {}", self.focus.as_deref().unwrap_or("")));
+        self.raise(EVENT_FOCUS, i);
     }
 
     /// Scrolls the list so a row the keyboard moved to is in view.
@@ -1229,6 +1289,177 @@ impl Flyout {
         if motion::reduced() {
             self.tick(0.0); // nothing animates: take the new position now
         }
+    }
+
+    // ---- screen readers ----
+    //
+    // Everything is painted, so Windows sees one window and nothing in it. The window's accessible object
+    // (`access.rs`) gives screen readers each control instead, as child ids 1..n of the items `Layout::told` lists,
+    // looked up afresh at every call: a rebuild underneath a screen reader's question changes the answer, never
+    // breaks it. Moving the keyboard tells them which one has the focus; a rebuild tells them what changed in place.
+
+    /// How many children the accessible object has now.
+    pub fn child_count(&self) -> i32 {
+        self.layout.told().len() as i32
+    }
+
+    /// The child id of item i; None: not told to a screen reader.
+    fn child_id(&self, i: usize) -> Option<i32> {
+        self.layout.told().iter().position(|&t| t == i).map(|c| c as i32 + 1)
+    }
+
+    /// The item a child id stands for now.
+    fn child_item(&self, id: i32) -> Option<usize> {
+        let told = self.layout.told();
+        usize::try_from(id)
+            .ok()
+            .filter(|&id| id >= 1)
+            .and_then(|id| told.get(id - 1).copied())
+    }
+
+    /// A WinEvent on item i, if it is told: for the window to raise, and in the trace.
+    fn raise(&mut self, event: u32, i: usize) {
+        let Some(id) = self.child_id(i) else { return };
+        let key = self.layout.items[i].key.clone().unwrap_or_default();
+        self.trace.push(format!("event {} {id} {key}", event_name(event)));
+        self.events.push((event, id));
+    }
+
+    /// The item with the keyboard focus, as the C# `focus` index holds it: also while it closes.
+    fn focus_held(&self) -> Option<usize> {
+        let key = self.focus.as_deref()?;
+        let i = self.index_of(key)?;
+        let it = &self.layout.items[i];
+        (it.click.is_some() || it.listed).then_some(i)
+    }
+
+    /// Everything a screen reader asks about child id; None: no such child now.
+    pub fn child(&self, id: i32) -> Option<Child> {
+        let i = self.child_item(id)?;
+        let shown = self.shown();
+        let it = &shown.items[i];
+        let at = shown.on_screen(it);
+        let mut state = it.marks();
+        if self.focusable(i) {
+            state |= FOCUSABLE;
+        }
+        if self.focus_held() == Some(i) {
+            state |= FOCUSED;
+        }
+        if it.scrolls && !intersects(shown.list_clip, at) {
+            state |= OFFSCREEN;
+        }
+        let window = self.place();
+        Some(Child {
+            key: it.key.clone(),
+            name: it.said().map(String::from),
+            description: it.description().map(String::from),
+            value: it.value.clone(),
+            role: it.role.msaa(),
+            state,
+            default_action: it.default_action(),
+            screen: Rect {
+                x: window.x + at.x,
+                y: window.y + at.y,
+                ..at
+            },
+        })
+    }
+
+    /// The child with the keyboard focus; 0: the panel itself (the C# `GetFocused`).
+    pub fn focused_child(&self) -> i32 {
+        self.focus_index().and_then(|i| self.child_id(i)).unwrap_or(0)
+    }
+
+    /// The child at a point on the screen: the topmost one there, as the mouse finds it (one scrolled out of the
+    /// list is not there). None: no child, the panel itself or outside it.
+    pub fn child_at(&self, (x, y): (i32, i32)) -> Option<i32> {
+        (1..=self.child_count()).rev().find(|&id| {
+            self.child(id)
+                .is_some_and(|c| c.state & OFFSCREEN == 0 && contains(c.screen, (x, y)))
+        })
+    }
+
+    /// What accDoDefaultAction (select None) or accSelect (Some(flags)) on child id asks for; None: no such child.
+    /// A tab selected by a screen reader is shown, as its click shows it.
+    pub fn ask(&self, id: i32, select: Option<u32>) -> Option<Vec<Asked>> {
+        let it = &self.layout.items[self.child_item(id)?];
+        let key = it.key.clone().unwrap_or_default();
+        let click = it.click.clone().map(|a| Asked::Click(a, key.clone()));
+        Some(match select {
+            None => click.into_iter().collect(),
+            Some(flags) => {
+                let focus = (flags & TAKE_FOCUS != 0 && it.key.is_some()).then(|| Asked::Focus(key.clone()));
+                let tab = (flags & TAKE_SELECTION != 0 && it.role == Role::Tab).then_some(click).flatten();
+                focus.into_iter().chain(tab).collect()
+            }
+        })
+    }
+
+    /// Does what a screen reader asked, now that its call is over. Hidden or closing, nothing: as a click there.
+    pub fn asked(&mut self, asked: Asked) {
+        if !self.visible || self.closing {
+            return;
+        }
+        match asked {
+            Asked::Click(action, from) => self.act(action, &from),
+            Asked::Focus(key) => {
+                if let Some(i) = self.index_of(&key) {
+                    self.set_focus(i);
+                }
+            }
+        }
+    }
+
+    /// After a rebuild: tells screen readers what changed in place – a switch flipped on the focused control, a
+    /// new label, the update's next step – which they don't notice by themselves in a window they see as painted
+    /// (the C# `Tell`). Only the focus and the update's progress: what a screen reader follows.
+    fn tell(&mut self, before: &HashMap<String, Said>) {
+        if !self.visible || self.closing {
+            return;
+        }
+        let focus = self.focus_index();
+        for i in self.layout.told() {
+            let it = &self.layout.items[i];
+            let Some((key, was)) = it.key.as_ref().and_then(|k| Some((k, before.get(k)?))) else {
+                continue;
+            };
+            if Some(i) != focus && key != "update" {
+                continue;
+            }
+            let now = said(it);
+            for (event, changed) in [
+                (EVENT_NAMECHANGE, was.0 != now.0),
+                (EVENT_STATECHANGE, was.1 != now.1),
+                (EVENT_VALUECHANGE, was.2 != now.2),
+            ] {
+                if changed {
+                    self.raise(event, i);
+                }
+            }
+        }
+    }
+}
+
+/// What a screen reader was told about an item: its name, its own state and its value.
+type Said = (Option<String>, u32, Option<String>);
+
+fn said(it: &Item) -> Said {
+    (it.said().map(String::from), it.marks(), it.value.clone())
+}
+
+/// Two rectangles overlap (.NET's `Rectangle.IntersectsWith`: touching edges don't).
+fn intersects(a: Rect, b: Rect) -> bool {
+    b.x < a.right() && a.x < b.right() && b.y < a.bottom() && a.y < b.bottom()
+}
+
+/// The child accNavigate reaches from the panel itself: its first or last; None for any other direction, which
+/// the window's standard object answers.
+pub fn navigate(children: i32, dir: u32) -> Option<i32> {
+    match dir {
+        FIRST_CHILD if children > 0 => Some(1),
+        LAST_CHILD if children > 0 => Some(children),
+        _ => None,
     }
 }
 
@@ -1801,7 +2032,7 @@ mod tests {
             "the trace says where it came to rest, once, not every frame"
         );
         let dumped = crate::ui::render::dump(&f.shown());
-        let out = dumped.lines().filter(|l| l.ends_with("\tout")).count();
+        let out = dumped.lines().filter(|l| l.contains("\tout\t")).count();
         assert!(out > 0, "a row scrolled above the list is marked out: {dumped}");
         let under = f.hover.and_then(|i| f.layout.items[i].key.clone());
         assert_eq!(
@@ -1913,5 +2144,432 @@ mod tests {
         f.snap.settings.sdr_while_recording = false;
         f.rebuild();
         assert!(!f.rolls["tile:recording"].moving(), "hidden: no rolling");
+    }
+
+    // ---- screen readers ----
+
+    use crate::ui::layout::{BUSY, CHECKED, COLLAPSED, EXPANDED, SELECTABLE, SELECTED, UNAVAILABLE};
+
+    const STATES: [&str; 6] = ["running", "stretch", "grace", "recording", "paused", "idle"];
+
+    /// Every child, by id.
+    fn children(f: &Flyout) -> Vec<Child> {
+        (1..=f.child_count())
+            .map(|id| f.child(id).expect("every id up to the count"))
+            .collect()
+    }
+
+    fn id_of(f: &Flyout, key: &str) -> i32 {
+        let all = children(f);
+        let at = all.iter().position(|c| c.key.as_deref() == Some(key));
+        at.unwrap_or_else(|| panic!("{key} is not a child: {:?}", keys(f))) as i32 + 1
+    }
+
+    /// The events raised since last asked, as the trace writes them.
+    fn told(f: &mut Flyout) -> Vec<String> {
+        f.events.clear();
+        let lines = std::mem::take(&mut f.trace);
+        lines.into_iter().filter(|l| l.starts_with("event ")).collect()
+    }
+
+    /// Every view a test can reach from a sample: the three tabs, a game's page with its slider, its lists.
+    fn every_view(state: &str, each: &mut dyn FnMut(&Flyout, &str)) {
+        for tab in ["tab:live", "tab:games", "tab:settings"] {
+            let mut f = opened(state);
+            click(&mut f, tab);
+            each(&f, tab);
+        }
+        let mut f = opened(state);
+        click(&mut f, "tab:games");
+        click(&mut f, "row:cs2");
+        click(&mut f, "card:bright");
+        each(&f, "page");
+        click(&mut f, "seg:more");
+        each(&f, "sizes");
+    }
+
+    #[test]
+    fn the_screen_reader_sees_every_control_and_text_in_order_with_the_csharp_roles_and_actions() {
+        for state in STATES {
+            every_view(state, &mut |f, view| {
+                let all = children(f);
+                let told: Vec<&Item> = f.layout.items.iter().filter(|it| it.accessible()).collect();
+                assert_eq!(told.len() as i32, f.child_count(), "{state} {view}");
+                assert!(f.child(0).is_none() && f.child(-1).is_none() && f.child(f.child_count() + 1).is_none());
+                for (c, it) in all.iter().zip(&told) {
+                    assert_eq!((&c.key, c.name.as_deref()), (&it.key, it.said()), "in layout order");
+                    assert!(c.name.is_some(), "every child has a name: {c:?}");
+                    let want = match (it.click.is_some(), it.role) {
+                        (false, _) => None,
+                        (true, Role::Check) => Some("Toggle"),
+                        (true, Role::Tab) => Some("Switch"),
+                        _ => Some("Press"),
+                    };
+                    assert_eq!(want, c.default_action, "{c:?}");
+                    assert_eq!(c.description.as_deref(), it.name.as_ref().and(it.tip.as_deref()));
+                    let role = match it.role {
+                        Role::Button => 0x2B,
+                        Role::Tab => 0x25,
+                        Role::Text => 0x29,
+                        Role::Check => 0x2C,
+                        Role::Radio => 0x2D,
+                        Role::Edit => 0x2A,
+                        Role::Slider => 0x33,
+                    };
+                    assert_eq!(role, c.role);
+                    if it.role != Role::Text && it.click.is_none() {
+                        assert_ne!(0, c.state & UNAVAILABLE, "kept for the keyboard but not clickable: {c:?}");
+                    }
+                }
+                if view.starts_with("tab:") {
+                    let tabs: Vec<(&str, u32)> = all[..3].iter().map(|c| (c.key.as_deref().unwrap(), c.state)).collect();
+                    for (key, st) in tabs {
+                        assert_eq!(0x25, all[id_of(f, key) as usize - 1].role);
+                        assert_eq!(
+                            SELECTABLE | if key == view { SELECTED } else { 0 },
+                            st & (SELECTABLE | SELECTED),
+                            "{key}"
+                        );
+                    }
+                }
+                // The dump numbers the same children: its last column is the child id.
+                let dumped = crate::ui::render::dump(&f.shown());
+                let ids: Vec<String> = dumped
+                    .lines()
+                    .filter(|l| !l.ends_with("\t-"))
+                    .map(|l| l.split('\t').next().unwrap().to_string())
+                    .collect();
+                assert_eq!(all.iter().map(|c| c.key.clone().unwrap_or_default()).collect::<Vec<_>>(), ids);
+            });
+        }
+    }
+
+    #[test]
+    fn each_kind_of_item_says_what_the_csharp_item_says() {
+        let mut f = opened("running");
+        let hdr = f.child(id_of(&f, "layer:hdr")).unwrap();
+        assert_eq!(
+            (Some("HDR, on"), 0x29, 0, None),
+            (hdr.name.as_deref(), hdr.role, hdr.state, hdr.default_action)
+        );
+        assert_eq!(
+            Some("SDR brightness, 40 of 100"),
+            f.child(id_of(&f, "layer:bright")).unwrap().name.as_deref()
+        );
+        let pause = f.child(id_of(&f, "pause")).unwrap();
+        assert_eq!((0x2B, FOCUSABLE, Some("Press")), (pause.role, pause.state, pause.default_action));
+        assert_eq!(1, id_of(&f, "tab:live"), "the tabs come first");
+
+        click(&mut f, "tab:games");
+        for (key, on) in [("hdr:cs2", true), ("hdr:hades2", false)] {
+            let c = f.child(id_of(&f, key)).unwrap();
+            assert_eq!((0x2C, on), (c.role, c.state & CHECKED != 0), "{key} is a check box of its own");
+        }
+        let row = f.child(id_of(&f, "row:cs2")).unwrap();
+        assert_eq!(Some("Counter-Strike 2, running, HDR · SDR 40 · 2368 × 1332"), row.name.as_deref());
+        f.typed('c');
+        f.typed('y');
+        let search = f.child(id_of(&f, "search")).unwrap();
+        assert_eq!(
+            (0x2A, Some("cy")),
+            (search.role, search.value.as_deref()),
+            "editable text, its value what was typed"
+        );
+
+        let mut f = opened("idle");
+        click(&mut f, "tab:games");
+        click(&mut f, "row:cs2");
+        let card = f.child(id_of(&f, "card:bright")).unwrap();
+        assert_eq!(COLLAPSED, card.state & (COLLAPSED | EXPANDED), "{card:?}");
+        click(&mut f, "card:bright");
+        assert_eq!(EXPANDED, f.child(id_of(&f, "card:bright")).unwrap().state & (COLLAPSED | EXPANDED));
+        let slider = f.child(id_of(&f, "slider")).unwrap();
+        assert_eq!(
+            (0x33, Some("40, 240 nits")),
+            (slider.role, slider.value.as_deref()),
+            "a slider whose value is its level"
+        );
+        assert_eq!(Some("Press"), slider.default_action, "its click does nothing, as the C# one's");
+        let windows = f.child(id_of(&f, "bright:windows")).unwrap();
+        assert_eq!((0x2C, 0), (windows.role, windows.state & CHECKED), "the game has its own level");
+
+        let mut f = opened("running");
+        click(&mut f, "tab:settings");
+        let mut s = sample("running");
+        s.update.as_mut().unwrap().step = UpdateStep::Downloading;
+        hold(s);
+        f.sync();
+        let update = f.child(id_of(&f, "update")).unwrap();
+        assert_eq!(
+            (Some("Downloading"), UNAVAILABLE | BUSY | FOCUSABLE, None),
+            (update.name.as_deref(), update.state, update.default_action),
+            "busy: unavailable, but still there for the keyboard"
+        );
+        assert_eq!(CHECKED, f.child(id_of(&f, "delay:3")).unwrap().state & CHECKED, "the chosen delay");
+    }
+
+    #[test]
+    fn each_child_is_where_it_shows_on_the_screen_and_the_hit_test_finds_it() {
+        for state in STATES {
+            every_view(state, &mut |f, view| {
+                let place = f.place();
+                let shown = f.shown();
+                for (i, &at) in shown.told().iter().enumerate() {
+                    let id = i as i32 + 1;
+                    let c = f.child(id).unwrap();
+                    let r = shown.on_screen(&shown.items[at]);
+                    assert_eq!(
+                        Rect {
+                            x: place.x + r.x,
+                            y: place.y + r.y,
+                            ..r
+                        },
+                        c.screen,
+                        "{state} {view} {c:?}"
+                    );
+                    if c.state & OFFSCREEN == 0 {
+                        let centre = (c.screen.x + c.screen.width / 2, c.screen.y + c.screen.height / 2);
+                        assert_eq!(Some(id), f.child_at(centre), "{state} {view}: the centre of {c:?}");
+                    }
+                }
+                assert_eq!(None, f.child_at((place.x - 5, place.y - 5)), "outside the panel");
+            });
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_out_of_the_list_are_offscreen_where_they_are() {
+        let mut f = opened("running");
+        click(&mut f, "tab:games");
+        let clip = f.shown().list_clip;
+        let p = (clip.x + 10, clip.y + 10);
+        f.wheel(p, -120 * 3, 3);
+        settle(&mut f);
+        assert!(f.layout.scroll > 0);
+        let place = f.place();
+        let list = f.shown().list_clip;
+        let mut off = 0;
+        for c in children(&f) {
+            let row = f.layout.find(c.key.as_deref().unwrap_or("")).filter(|it| it.scrolls);
+            let Some(row) = row else { continue };
+            let y = place.y + row.rect.y - f.layout.scroll;
+            assert_eq!(y, c.screen.y, "scrolled with the list: {c:?}");
+            let local = Rect {
+                y: c.screen.y - place.y,
+                x: c.screen.x - place.x,
+                ..c.screen
+            };
+            let seen = intersects(list, local);
+            assert_eq!(!seen, c.state & OFFSCREEN != 0, "{c:?}");
+            off += usize::from(!seen);
+            if !seen {
+                let centre = (c.screen.x + c.screen.width / 2, c.screen.y + c.screen.height / 2);
+                assert_ne!(
+                    f.child_at(centre),
+                    Some(id_of(&f, c.key.as_deref().unwrap())),
+                    "not found where it can't be seen"
+                );
+            }
+        }
+        assert!(off > 0, "rows above and below the list are offscreen");
+    }
+
+    #[test]
+    fn the_keyboard_focus_is_told_and_is_the_focused_child() {
+        let mut f = opened("running");
+        told(&mut f);
+        assert_eq!(0, f.focused_child(), "nothing focused: the panel itself");
+        f.key(Key::Tab, false, false);
+        let key = focus(&f).unwrap();
+        let id = id_of(&f, &key);
+        assert_eq!(vec![format!("event EVENT_OBJECT_FOCUS {id} {key}")], told(&mut f));
+        assert_eq!(id, f.focused_child());
+        assert_eq!(FOCUSED | FOCUSABLE, f.child(id).unwrap().state & (FOCUSED | FOCUSABLE));
+        f.key(Key::Tab, false, false);
+        let next = focus(&f).unwrap();
+        assert_eq!(vec![format!("event EVENT_OBJECT_FOCUS {} {next}", id_of(&f, &next))], told(&mut f));
+        assert_eq!(0, f.child(id).unwrap().state & FOCUSED, "the one before lost it");
+        f.key(Key::Tab, false, false);
+        assert_eq!(1, f.events.len(), "the window gets each event to raise: {:?}", f.events);
+        assert_eq!((EVENT_FOCUS, f.focused_child()), f.events[0]);
+        // The mouse hides the ring but the focus stays where it was, as in the C#.
+        f.mouse_move((5, 5));
+        assert_ne!(0, f.focused_child());
+    }
+
+    #[test]
+    fn a_flipped_switch_a_new_tab_and_the_updates_steps_are_told_as_the_csharp_tells_them() {
+        // Space on the focused switch: its state changed.
+        let mut f = opened("running");
+        while focus(&f).as_deref() != Some("tile:recording") {
+            f.key(Key::Tab, false, false);
+        }
+        let id = id_of(&f, "tile:recording");
+        let was = f.child(id).unwrap().state & CHECKED;
+        told(&mut f);
+        press(&mut f, Key::Space);
+        assert_eq!(vec![format!("event EVENT_OBJECT_STATECHANGE {id} tile:recording")], told(&mut f));
+        assert_ne!(was, f.child(id).unwrap().state & CHECKED, "and reads the new value");
+        // The same by its default action, done after the screen reader's call.
+        for asked in f.ask(id, None).unwrap() {
+            f.asked(asked);
+        }
+        assert_eq!(vec![format!("event EVENT_OBJECT_STATECHANGE {id} tile:recording")], told(&mut f));
+        assert_eq!(was, f.child(id).unwrap().state & CHECKED);
+        // A click on a switch the keyboard isn't on: the C# tells nothing (a screen reader follows the focus).
+        click(&mut f, "tab:settings");
+        told(&mut f);
+        click(&mut f, "tile:startup");
+        assert!(sent(&mut f).iter().any(|s| s.starts_with("SetStartWithWindows")));
+        assert_eq!(Vec::<String>::new(), told(&mut f));
+
+        // Ctrl+Tab: the new tab is now selected, and has the focus.
+        let mut f = opened("running");
+        told(&mut f);
+        press(&mut f, Key::Tab);
+        told(&mut f);
+        f.key(Key::Tab, true, false);
+        let games = id_of(&f, "tab:games");
+        assert_eq!(
+            vec![
+                format!("event EVENT_OBJECT_STATECHANGE {games} tab:games"),
+                format!("event EVENT_OBJECT_FOCUS {games} tab:games")
+            ],
+            told(&mut f)
+        );
+        assert_ne!(0, f.child(games).unwrap().state & SELECTED);
+
+        // The update's steps: its name and state, though the keyboard is elsewhere; its label rolls.
+        let mut f = opened("running");
+        click(&mut f, "tab:settings");
+        told(&mut f);
+        let id = id_of(&f, "update");
+        for step in [UpdateStep::Downloading, UpdateStep::Verifying, UpdateStep::Restarting] {
+            let mut s = sample("running");
+            s.update.as_mut().unwrap().step = step;
+            hold(s);
+            f.sync();
+            let lines = told(&mut f);
+            assert!(
+                lines.contains(&format!("event EVENT_OBJECT_NAMECHANGE {id} update")),
+                "{step:?}: {lines:?}"
+            );
+            assert!(f.rolls["update"].moving(), "its label rolls");
+        }
+
+        // Typing into the search box: its new value, and the focus only once.
+        let mut f = opened("running");
+        click(&mut f, "tab:games");
+        told(&mut f);
+        f.typed('c');
+        let id = id_of(&f, "search");
+        // The C# `Type` puts the keyboard in the box before its rebuild: the new value, then the focus.
+        assert_eq!(
+            vec![
+                format!("event EVENT_OBJECT_VALUECHANGE {id} search"),
+                format!("event EVENT_OBJECT_FOCUS {id} search")
+            ],
+            told(&mut f)
+        );
+        f.typed('y');
+        assert_eq!(vec![format!("event EVENT_OBJECT_VALUECHANGE {id} search")], told(&mut f));
+
+        // Hidden, or while it closes, nothing is told.
+        f.dismiss(true);
+        f.sync();
+        assert_eq!(Vec::<String>::new(), told(&mut f));
+    }
+
+    #[test]
+    fn the_default_action_and_select_do_what_a_click_does() {
+        let mut f = opened("running");
+        let pause = id_of(&f, "pause");
+        let asked = f.ask(pause, None).unwrap();
+        assert_eq!(
+            vec![Asked::Click(Action::Send(Command::SetPaused(true)), "pause".to_string())],
+            asked
+        );
+        assert_eq!(Vec::<String>::new(), sent(&mut f), "nothing inside the screen reader's call");
+        for a in asked {
+            f.asked(a);
+        }
+        assert_eq!(vec!["SetPaused(true)"], sent(&mut f));
+
+        let settings = id_of(&f, "tab:settings");
+        for a in f.ask(settings, None).unwrap() {
+            f.asked(a);
+        }
+        assert_eq!(Tab::Settings, f.view.tab, "a tab's default action shows it");
+        let games = id_of(&f, "tab:games");
+        for a in f.ask(games, Some(TAKE_FOCUS | TAKE_SELECTION)).unwrap() {
+            f.asked(a);
+        }
+        assert_eq!(
+            (Tab::Games, Some("tab:games".to_string())),
+            (f.view.tab, focus(&f)),
+            "selected: shown, and focused"
+        );
+        let row = id_of(&f, "row:cs2");
+        for a in f.ask(row, Some(TAKE_FOCUS | TAKE_SELECTION)).unwrap() {
+            f.asked(a);
+        }
+        assert_eq!(
+            (Tab::Games, Some("row:cs2".to_string())),
+            (f.view.tab, focus(&f)),
+            "a row only takes the focus"
+        );
+        let hdr = id_of(&f, "hdr:cs2");
+        for a in f.ask(hdr, None).unwrap() {
+            f.asked(a);
+        }
+        assert_eq!(vec![r#"SetGameHdr { exe: "cs2", on: false }"#], sent(&mut f));
+        let live = opened("running");
+        assert_eq!(Some(vec![]), live.ask(id_of(&live, "layer:hdr"), None), "a text has nothing to do");
+        assert_eq!(None, live.ask(live.child_count() + 1, None), "no such child");
+
+        let asked = f.ask(id_of(&f, "hdr:cs2"), None).unwrap();
+        f.dismiss(true);
+        for a in asked {
+            f.asked(a);
+        }
+        assert_eq!(Vec::<String>::new(), sent(&mut f), "hidden: as a click there, nothing");
+    }
+
+    #[test]
+    fn a_screen_reader_holding_on_through_rebuilds_tab_changes_and_closing_gets_answers_never_a_panic() {
+        let mut f = opened("running");
+        let steps: [fn(&mut Flyout); 8] = [
+            |f| click(f, "tab:games"),
+            |f| f.typed('x'),
+            |f| {
+                hold(sample("paused"));
+                f.sync()
+            },
+            |f| click(f, "tab:settings"),
+            |f| f.dismiss(false),
+            settle,
+            |f| f.toggle(),
+            |f| f.dismiss(true),
+        ];
+        for step in steps {
+            let n = f.child_count();
+            step(&mut f);
+            for id in -2..n + 3 {
+                let now = f.child(id);
+                assert_eq!(now.is_some(), id >= 1 && id <= f.child_count(), "id {id} after a change");
+                let _ = f.child_at((id * 37, id * 41));
+                let asked = f.ask(id, Some(TAKE_FOCUS | TAKE_SELECTION));
+                assert_eq!(asked.is_some(), now.is_some());
+                for a in asked.into_iter().flatten() {
+                    f.asked(a);
+                }
+            }
+            let _ = f.focused_child();
+        }
+        assert_eq!(None, navigate(0, FIRST_CHILD), "no children: nowhere");
+        assert_eq!(
+            (Some(1), Some(7), None),
+            (navigate(7, FIRST_CHILD), navigate(7, LAST_CHILD), navigate(7, 1))
+        );
     }
 }

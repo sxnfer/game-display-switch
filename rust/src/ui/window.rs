@@ -43,14 +43,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, MSG,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, MSG, OBJID_CLIENT,
     SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use super::access::{self, WM_ACCESS, WM_ACCESS_CALL};
 use super::colour::{self, Palette};
 use super::flyout::{Flyout, Key, Launch, Measure};
 use super::motion;
@@ -286,6 +287,7 @@ pub fn sync() {
 
 /// On exit: the window goes.
 pub fn stop() {
+    access::forget();
     if let Some(w) = WINDOW.take() {
         // SAFETY: the window is this thread's own; its state is already out of the thread-local.
         unsafe {
@@ -314,9 +316,13 @@ fn run(work: &mut dyn FnMut(&mut Window)) -> bool {
         work(w);
         let launches = w.after(was);
         let quiet = w.test.as_ref().is_some_and(|t| t.trace.is_some());
-        Some((launches, quiet))
+        Some((launches, quiet, w.hwnd, std::mem::take(&mut w.flyout.events)))
     });
-    let Some((launches, quiet)) = done else { return false };
+    let Some((launches, quiet, hwnd, events)) = done else {
+        return false;
+    };
+    // Outside the state: a screen reader's in-context hook may ask the flyout at once.
+    access::raise(hwnd, &events);
     // Outside the state: starting a program can pump messages.
     for launch in launches {
         if !quiet {
@@ -324,6 +330,20 @@ fn run(work: &mut dyn FnMut(&mut Window)) -> bool {
         }
     }
     true
+}
+
+/// A look at the flyout for a screen reader's question, if this is its window and the flyout is free: "not
+/// connected" once the window has gone, E_FAIL while the flyout is in the middle of something. Always on the UI
+/// thread (`access.rs` brings every call there). Nothing is changed and nothing is called out while it looks.
+pub fn read<R>(hwnd: HWND, look: impl FnOnce(&Flyout) -> R) -> windows::core::Result<R> {
+    use windows::Win32::Foundation::{CO_E_OBJNOTCONNECTED, E_FAIL};
+    WINDOW.with(|cell| {
+        let state = cell.try_borrow().map_err(|_| E_FAIL)?;
+        match state.as_ref() {
+            Some(w) if w.hwnd == hwnd => Ok(look(&w.flyout)),
+            _ => Err(CO_E_OBJNOTCONNECTED.into()),
+        }
+    })
 }
 
 /// What arrived while the state was in use, in the order it came, including what arrives while this runs.
@@ -692,6 +712,11 @@ impl Window {
                 }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)), // the paint covers all of it
+            WM_ACCESS => {
+                for asked in access::take_asked() {
+                    self.flyout.asked(asked);
+                }
+            }
             WM_SIZE => {
                 if let Some(target) = &self.target {
                     let size = D2D_SIZE_U {
@@ -810,6 +835,16 @@ impl Window {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A panic must never unwind into Windows: it is logged (D-011), the flyout hides, and the app carries on.
     let handled = crate::carry_on(|| {
+        // A screen reader asks for the window's contents: answered even while the flyout is busy, since making
+        // the object reads nothing of its state. Other objects (the window's frame) are Windows' own.
+        if msg == WM_GETOBJECT && lparam.0 as i32 == OBJID_CLIENT.0 {
+            return Some(access::answer(hwnd, wparam));
+        }
+        // A screen reader's call, brought from COM's worker thread: it looks at the state itself, shared.
+        if msg == WM_ACCESS_CALL {
+            access::run_waiting();
+            return Some(LRESULT(0));
+        }
         if let Some(r) = test_message(msg, wparam) {
             return r;
         }
@@ -872,6 +907,8 @@ fn test_message(msg: u32, wparam: WPARAM) -> Option<Option<LRESULT>> {
             sample::hold(snap);
             super::sync();
         }
+        // wParam 2: the accessible object's next call panics instead, to see that it stays inside.
+        _ if msg == ids.2 && wparam.0 == 2 => access::panic_next(),
         _ if msg == ids.2 => panic!("a panic in the flyout, asked for by HdrSwitch.TestPanic"),
         _ => return None,
     }

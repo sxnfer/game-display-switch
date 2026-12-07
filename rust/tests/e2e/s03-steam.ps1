@@ -69,7 +69,7 @@ $rust | Set-Content (Join-Path $Out 's03a.rust.display.log'); $csLines | Set-Con
 
 # Lines only the resolution slice writes are left out of the comparison: its start-up revert, and the C# build's
 # "revert -> nothing to put back (no mode of ours)" after a settle.
-$later = @('startup-revert', 'revert')
+$later = @()
 $from = { param($l) $i = 0; for (; $i -lt $l.Count; $i++) { if ($l[$i] -match ' steam-running ') { break } }; if ($i -lt $l.Count) { $l[$i..($l.Count - 1)] } else { @() } }
 $sr = @(Get-Shape (& $from $rust) $later); $sc = @(Get-Shape (& $from $csLines) $later)
 $names = { param($s) ($s | ForEach-Object { ($_ -split ' ')[0] }) -join ' ' }
