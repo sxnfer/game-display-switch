@@ -7,9 +7,10 @@
 //!
 //! One timer: it runs only while the flyout shows and something moves (every 10 ms, which Windows makes ~16) or
 //! waits (the scroll bar fading, the slider's save, the countdown); otherwise it is killed. The C# app steps its
-//! springs on a DwmFlush thread instead; a WM_TIMER is coarser but needs no thread.
+//! springs on a DwmFlush thread instead; a WM_TIMER is coarser but needs no thread. Its messages come through the
+//! tray's message loop (`tray::run`), the UI thread's only one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io::Write;
 use std::rc::Rc;
@@ -29,7 +30,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTDT_INITIAL, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
     TTM_DELTOOLW, TTM_SETDELAYTIME, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
@@ -41,14 +41,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, MSG, OBJID_CLIENT,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetForegroundWindow, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, CS_DROPSHADOW, HWND_TOPMOST, IDC_ARROW, OBJID_CLIENT, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
+    SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use super::access::{self, WM_ACCESS, WM_ACCESS_CALL};
@@ -65,14 +65,30 @@ const WM_MOUSELEAVE: u32 = 0x02A3; // in the windows crate's Controls, as WM_MOU
 const TIMER: usize = 1;
 const FRAME_MS: u32 = 10; // USER_TIMER_MINIMUM: Windows makes it a tick of ~16 ms
 
-/// What `--flyout-sample` adds: a trace of what happened, staying alive after a close, and the messages a test
-/// posts to toggle it, give it another state, and make it panic.
+/// What a test run adds (`--flyout-sample`, or the app with HDRSWITCH_DATA set): a trace of what happened, whether
+/// it stays alive after a close, and the messages a test posts to toggle it, give it another state, and make it
+/// panic.
 struct Test {
     trace: Option<String>,
     stay: bool,
     toggle: u32,
     sync: u32,
     panic: u32,
+}
+
+impl Test {
+    fn new(trace: Option<String>, stay: bool) -> Test {
+        // SAFETY: registers names; plain constants.
+        unsafe {
+            Test {
+                trace,
+                stay,
+                toggle: RegisterWindowMessageW(w!("HdrSwitch.TestToggle")),
+                sync: RegisterWindowMessageW(w!("HdrSwitch.TestSync")),
+                panic: RegisterWindowMessageW(w!("HdrSwitch.TestPanic")),
+            }
+        }
+    }
 }
 
 struct Window {
@@ -103,6 +119,8 @@ thread_local! {
     /// What Windows said while the state was in use (a message sent from inside `after`, such as the deactivation
     /// SetWindowPos or SetForegroundWindow can cause): handled as soon as it is free, never dropped.
     static LATER: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    /// `stop` was called while the state was in use (Exit, clicked in the flyout): the window goes once it is free.
+    static STOP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A message that changes what the flyout should do, whenever it arrives.
@@ -161,10 +179,22 @@ fn seconds() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// Once, at start-up: makes the window, hidden. Nothing shows until `toggle`.
+/// Once, at start-up: makes the window, hidden. Nothing shows until `toggle`. In a test run what it shows, sends
+/// and would open is written to flyout.trace in the data folder (and what it lays out to flyout.trace.items), as
+/// `--flyout-sample --trace` does, and nothing is opened.
 pub fn start(host: Host) {
     if let Err(e) = make(host) {
         crate::app().guard.error("Making the flyout's window", &e.to_string());
+        return;
+    }
+    let data = &crate::app().data;
+    if data.test {
+        let trace = data.dir.join("flyout.trace").to_string_lossy().into_owned();
+        WINDOW.with_borrow_mut(|w| {
+            if let Some(w) = w {
+                w.test = Some(Test::new(Some(trace), true));
+            }
+        });
     }
 }
 
@@ -188,7 +218,7 @@ fn make(host: Host) -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("HdrSwitch.Flyout"),
-            w!("Display Switch"),
+            &HSTRING::from(crate::NAME),
             WS_POPUP,
             0,
             0,
@@ -232,7 +262,7 @@ fn make(host: Host) -> windows::core::Result<()> {
         // The C# flyout's ToolTip waits 600 ms.
         SendMessageW(tooltip, TTM_SETDELAYTIME, Some(WPARAM(TTDT_INITIAL as usize)), Some(LPARAM(600)));
 
-        let none: Measure = Box::new(|_, _, _| (0, 0)); // until it opens on a monitor and has its fonts
+        let none: Measure = Box::new(|_, _, _| (0, 0)); // no fonts before it opens on a monitor
         let empty = Rect {
             x: 0,
             y: 0,
@@ -268,27 +298,47 @@ fn make(host: Host) -> windows::core::Result<()> {
 
 /// The tray icon was clicked: open, or close if it is open.
 pub fn toggle() {
-    with(|w| {
-        if w.flyout.toggle_opens() {
-            w.before_open();
-        }
-        w.flyout.toggle();
-        w.dirty = true;
+    guarded(|| {
+        with(|w| {
+            if w.flyout.toggle_opens() {
+                w.before_open();
+            }
+            w.flyout.toggle();
+            w.dirty = true;
+        });
     });
 }
 
 /// Something changed: rebuilt if it shows, else nothing.
 pub fn sync() {
-    with(|w| {
-        w.flyout.sync();
-        w.dirty = true;
+    guarded(|| {
+        with(|w| {
+            w.flyout.sync();
+            w.dirty = true;
+        });
     });
 }
 
-/// On exit: the window goes.
+/// The engine's door into the flyout: a panic in it is the flyout's (D-011). It is logged, the flyout hides, and
+/// the engine, whose work was done before it called, carries on.
+fn guarded(work: impl FnOnce()) {
+    if crate::carry_on(work).is_none() {
+        if let Some(hwnd) = WINDOW.with(|cell| Some(cell.try_borrow().ok()?.as_ref()?.hwnd)) {
+            hide_after_panic(hwnd);
+        }
+    }
+}
+
+/// On exit: the window goes, at once or, when Exit was clicked in it, as soon as that click is handled. On another
+/// thread (the last-chance path) there is no window of this thread's to destroy, and nothing is done.
 pub fn stop() {
+    let state = WINDOW.with(|cell| cell.try_borrow_mut().map(|mut state| state.take()));
+    let Ok(state) = state else {
+        STOP.set(true);
+        return;
+    };
     access::forget();
-    if let Some(w) = WINDOW.take() {
+    if let Some(w) = state {
         // SAFETY: the window is this thread's own; its state is already out of the thread-local.
         unsafe {
             let _ = DestroyWindow(w.hwnd);
@@ -328,6 +378,9 @@ fn run(work: &mut dyn FnMut(&mut Window)) -> bool {
         if !quiet {
             start_program(&launch);
         }
+    }
+    if STOP.take() {
+        stop();
     }
     true
 }
@@ -499,7 +552,7 @@ impl Window {
                 // Its drawing resources go (the fonts stay for the next open), and as the C# app does after hiding,
                 // what the flyout used is given back to Windows.
                 self.target = None;
-                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                crate::discover::trim();
             }
         }
         self.set_timer();
@@ -923,16 +976,7 @@ pub fn flyout_sample(args: &[String]) -> i32 {
     dress(&mut snap, args);
     sample::in_dir(&mut snap, &crate::app().data.dir.to_string_lossy());
     sample::hold(snap);
-    // SAFETY: registers names; plain constants.
-    let test = unsafe {
-        Test {
-            trace: arg(args, "--trace").map(String::from),
-            stay: has(args, "--stay"),
-            toggle: RegisterWindowMessageW(w!("HdrSwitch.TestToggle")),
-            sync: RegisterWindowMessageW(w!("HdrSwitch.TestSync")),
-            panic: RegisterWindowMessageW(w!("HdrSwitch.TestPanic")),
-        }
-    };
+    let test = Test::new(arg(args, "--trace").map(String::from), has(args, "--stay"));
     super::start(sample::host());
     let theme = arg(args, "--theme").map(String::from);
     let made = with(|w| {
@@ -944,15 +988,7 @@ pub fn flyout_sample(args: &[String]) -> i32 {
         return 1; // error.log says why
     }
     super::toggle();
-    let mut message = MSG::default();
-    // SAFETY: `message` is a whole MSG for GetMessageW to fill in, and the one handed on after.
-    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-        // SAFETY: as above. TranslateMessage makes the WM_CHAR that typing into the search needs.
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
+    crate::tray::run();
     super::stop();
     0
 }
