@@ -115,6 +115,8 @@ pub const POWER: usize = 4;
 pub const SESSION: usize = 5;
 /// Steam marked a game as running: Play was pressed (the value is Steam's app id).
 pub const STEAM_STARTED: usize = 6;
+/// The game scan's thread is done: what it found is to be merged.
+pub const SCANNED: usize = 7;
 
 #[cfg(windows)]
 pub use win::{create, kill_timer, notify, post, register_hotkey, remove_icon, run, set_timer, show};
@@ -402,7 +404,7 @@ mod win {
 // ---- elsewhere than Windows: what the engine asked the tray for, kept for the checks to look at ----
 
 #[cfg(not(windows))]
-pub use sim::{kill_timer, notify, register_hotkey, set_timer, show};
+pub use sim::{kill_timer, notify, post, register_hotkey, set_timer, show};
 
 #[cfg(not(windows))]
 pub mod sim {
@@ -438,6 +440,9 @@ pub mod sim {
     pub fn register_hotkey() -> bool {
         !HOTKEY_TAKEN.get()
     }
+
+    /// Word from another thread has no window to go to here: a check hands it to the engine itself.
+    pub fn post(_code: usize, _value: isize) {}
 }
 
 #[cfg(test)]

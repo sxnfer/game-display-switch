@@ -11,9 +11,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::contract::{self, AppInfo, Command, Host, Live, Settings, Snapshot};
+use crate::discover::{self, Found, Roots};
 use crate::games::{ignore_case, Games};
 use crate::hdr::{self, Display, Off, Tries, HDR_TRIES};
 use crate::switchlog::{kv, then};
@@ -32,6 +34,9 @@ pub const STEAM: usize = 4;
 const STEAM_WAIT_MS: u32 = 60_000;
 /// A process of the game Steam was starting counts as that start for this long after Play.
 const STEAM_START_MS: i64 = 90_000;
+/// Newly installed games are looked for this long after a start (on a first run: at once).
+pub const LATER: usize = 5;
+const LATER_MS: u32 = 30_000;
 
 const HOTKEY_TEXT: &str = "Ctrl+Alt+H";
 const NOTHING: Option<&str> = None;
@@ -145,6 +150,8 @@ pub struct Engine {
     prelaunched: Option<(String, i64)>,
     /// The state changed: the flyout is told once this piece of work is done (see `with`).
     sync_due: bool,
+    /// The game scan under way, and whether its result is announced even when it found nothing new.
+    scanning: Option<(JoinHandle<Vec<Found>>, bool)>,
 }
 
 thread_local! {
@@ -199,13 +206,14 @@ fn programs() -> Vec<String> {
 }
 
 /// For the end-to-end tests, and only in a test run: a command as the flyout will send it (1: pause or resume, 2:
-/// the wait in seconds; anything else: none), and then everything the flyout would be given, written to
-/// snapshot.txt in the data folder.
+/// the wait in seconds, 3: scan for games; anything else: none), and then everything the flyout would be given,
+/// written to snapshot.txt in the data folder.
 pub fn test_command(app: &App, what: usize, value: isize) {
     let host = host();
     match what {
         1 => (host.send)(Command::SetPaused(value != 0)),
         2 => (host.send)(Command::SetDelay(value as i32)),
+        3 => (host.send)(Command::ScanForGames),
         _ => {}
     }
     let text = format!("{:#?}\r\nprograms: {:?}\r\n", (host.snapshot)(), (host.programs)());
@@ -308,7 +316,9 @@ impl Engine {
             steam: None,
             prelaunched: None,
             sync_due: false,
+            scanning: None,
         };
+        let first_run = !app.data.dir.join("games.txt").exists();
         engine.load_list();
         // A reader of the log takes this line as "the app is up". The pairs about resolutions come with them.
         app.log.write(
@@ -338,6 +348,12 @@ impl Engine {
         engine.set_scan_rate();
         tray::set_timer(SCAN, engine.scan_ms);
         engine.update_tray();
+        // Newly installed games: looked for at once on a first run, otherwise once, 30 s after the start.
+        if first_run {
+            engine.scan_in_background(true);
+        } else {
+            tray::set_timer(LATER, LATER_MS);
+        }
         engine
     }
 
@@ -375,6 +391,10 @@ impl Engine {
                 self.forget_removed();
                 self.rescan();
             }
+            LATER => {
+                tray::kill_timer(LATER);
+                self.scan_in_background(false);
+            }
             _ => {}
         }
     }
@@ -385,6 +405,7 @@ impl Engine {
             tray::EXITED => self.exited(value as u32),
             tray::FILES_CHANGED => tray::set_timer(RELOAD, RELOAD_MS), // again from the start with every change
             tray::STEAM_STARTED => self.steam_started(value as i32),
+            tray::SCANNED => self.scanned(),
             tray::DISPLAY_CHANGED => {
                 self.log("display-changed", &[self.state(), then("no mode of ours: nothing to do")]);
                 self.update_tray(); // HDR may have been switched by hand
@@ -430,8 +451,8 @@ impl Engine {
             Command::SetPaused(on) => self.set_paused(on),
             Command::SetDelay(seconds) => self.set_delay(seconds),
             Command::SetGameHdr { exe, on } => self.set_game_hdr(&exe, on),
-            Command::Exit => {}                                        // never comes here: see the free `send`
-            Command::ScanForGames => {}                                // slice 4, discovery
+            Command::Exit => {} // never comes here: see the free `send`
+            Command::ScanForGames => self.scan_in_background(true),
             Command::SetSdrWhileRecording(_) => {}                     // slice 5, recording
             Command::SetArea { .. } | Command::SetStretch { .. } => {} // slice 6, resolutions
             Command::SetBrightness { .. } => {}                        // slice 7, brightness
@@ -1129,6 +1150,72 @@ impl Engine {
         }
     }
 
+    // ---- the game scan ----
+
+    /// Looks for newly installed games on a thread of its own, at below-normal priority, so switching never waits
+    /// for it; what it finds is merged once it is done (`scanned`). Asked again while one runs: nothing more.
+    fn scan_in_background(&mut self, announce: bool) {
+        if self.scanning.is_some() {
+            return;
+        }
+        // Steam's folder is read here, on the UI thread: the checks' registry is a thread's own (data.rs).
+        let (app, steam) = (self.app, steam::folder(&self.app.data));
+        let thread = std::thread::Builder::new().name("Game scan".to_string()).spawn(move || {
+            discover::below_normal();
+            // Why: as in the C# app, a scan that fails finds nothing; the panic is still written to error.log.
+            let found = crate::carry_on(|| discover::scan(&Roots::of_this_pc(steam), &app.guard)).unwrap_or_default();
+            tray::post(tray::SCANNED, 0);
+            found
+        });
+        match thread {
+            Ok(thread) => self.scanning = Some((thread, announce)),
+            Err(e) => self.app.guard.error("Couldn't start the game scan", &e.to_string()),
+        }
+    }
+
+    /// The scan's thread is done (it ends right after it says so): what it found goes onto the list.
+    fn scanned(&mut self) {
+        let Some((thread, announce)) = self.scanning.take() else { return };
+        let found = thread.join().unwrap_or_default();
+        self.merge_found(&found, announce);
+    }
+
+    /// A game found that isn't on either list is added with its launcher's note. Nothing the user wrote is changed,
+    /// reordered or removed: a game on the never list stays there, and only a game added by hand (or without a
+    /// note) is given the launcher's note. A line the user deleted is found again, as the file's header says.
+    fn merge_found(&mut self, found: &[Found], announce: bool) {
+        let list = &mut self.list;
+        let added: Vec<&Found> = found
+            .iter()
+            .filter(|f| !list.games.contains(&f.name) && !list.excluded.contains(&f.name))
+            .collect();
+        for f in &added {
+            list.games.push(f.name.clone());
+            list.labels.insert(f.name.clone(), f.label.clone());
+        }
+        let unnamed: Vec<&Found> = found
+            .iter()
+            .filter(|f| list.games.contains(&f.name) && list.labels.get(&f.name).is_none_or(|label| label == "added by hand"))
+            .collect();
+        for f in &unnamed {
+            list.labels.insert(f.name.clone(), f.label.clone());
+        }
+        self.listed = self.list.games.iter().cloned().collect();
+        if !added.is_empty() || !unnamed.is_empty() {
+            self.list.save(&self.app.data.dir.join("games.txt"), &self.app.guard);
+        }
+        if !added.is_empty() {
+            self.rescan(); // a game just added may be running already
+            let names: Vec<&str> = added.iter().take(3).map(|f| f.label.as_str()).collect();
+            let (s, more) = (if added.len() == 1 { "" } else { "s" }, if added.len() > 3 { "…" } else { "" });
+            tray::notify(&format!("Found {} new game{s}: {}{more}", added.len(), names.join(", ")));
+        } else if announce {
+            tray::notify("No new games found.");
+        }
+        self.sync_due = true;
+        discover::trim();
+    }
+
     /// The note the list has for a game ("Steam: Cyberpunk 2077"), or its name.
     fn label_of<'a>(&'a self, name: &'a str) -> &'a str {
         let label = self.list.labels.get(name).filter(|label| !label.is_empty());
@@ -1234,7 +1321,7 @@ impl Engine {
                 then("putting back whatever is still switched"),
             ],
         );
-        for timer in [SCAN, GRACE, RELOAD, STEAM] {
+        for timer in [SCAN, GRACE, RELOAD, STEAM, LATER] {
             tray::kill_timer(timer);
         }
         (self.grace, self.steam) = (None, None);
@@ -1312,6 +1399,7 @@ impl Engine {
                 })
                 .collect(),
             notice: self.notice.clone(),
+            scanning: self.scanning.is_some(),
             ..Default::default()
         }
     }
@@ -2564,7 +2652,6 @@ mod runs {
         for command in [
             Command::SetSdrWhileRecording(true),
             Command::SetStartWithWindows(true),
-            Command::ScanForGames,
             Command::InstallUpdate,
             Command::SetBrightness {
                 exe: "cs2".to_string(),
@@ -2611,6 +2698,9 @@ mod runs {
         let text = crate::testkit::text_of(&rig.dir.join("snapshot.txt"));
         assert!(text.contains("paused: false,") && text.contains("delay_secs: 10,"), "{text}");
         assert!(text.contains("programs: [\"cs2\", \"discord\"]"), "{text}");
+        test_command(rig.app, 3, 0);
+        let text = crate::testkit::text_of(&rig.dir.join("snapshot.txt"));
+        assert!(text.contains("scanning: true,"), "{text}");
         with(Engine::exit);
         assert_eq!(vec![false], rig.hdr());
     }
@@ -2628,13 +2718,229 @@ mod runs {
         }
         assert!(rig.lines().is_empty(), "ten seconds of looks: not a line in display.log");
         assert_eq!(
-            vec![(SCAN, 250)],
+            vec![(SCAN, 250), (LATER, 30_000)],
             TIMERS.with_borrow(|timers| timers.clone().into_iter().collect::<Vec<_>>()),
-            "one timer"
+            "the looks' timer, and the game scan's half a minute after the start"
         );
         assert_eq!(shown, SHOWN.with_borrow(Clone::clone));
         assert!(!rig.dir.join("error.log").exists() && !rig.dir.join("hdr.state").exists());
         assert!(!e.sync_due, "and the flyout isn't told of anything");
+    }
+
+    // ---- the game scan ----
+
+    /// Steam with these games installed, each in a folder of its name with its exe: what the game scan finds.
+    fn steam_games(rig: &Rig, games: &[(u32, &str, &str)]) {
+        let apps = rig.dir.join("Steam").join("steamapps");
+        for (id, name, exe) in games {
+            let folder = apps.join("common").join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(exe), [0u8; 64]).unwrap();
+            let text = format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"name\"\t\t\"{name}\"\n\t\"installdir\"\t\t\"{name}\"\n}}\n");
+            fs::write(apps.join(format!("appmanifest_{id}.acf")), text).unwrap();
+        }
+        let steam = rig.dir.join("Steam").display().to_string();
+        crate::data::registry::write_text(rig.app.data.steam_key, "SteamPath", &steam);
+    }
+
+    /// games.txt as the app writes it: its explanation, then these lines.
+    fn games_file(lines: &[&str]) -> String {
+        let mut text = String::from("\u{feff}");
+        for line in crate::games::Games::default()
+            .lines()
+            .iter()
+            .map(String::as_str)
+            .chain(lines.iter().copied())
+        {
+            text = text + line + "\r\n";
+        }
+        text
+    }
+
+    fn scanning(e: &Engine) -> bool {
+        e.snapshot().scanning
+    }
+
+    // The C# app: no games.txt yet is a first run, which scans at once (LoadGames, then ScanInBackground(true)).
+    #[test]
+    fn a_first_run_scans_at_once_and_lists_what_it_finds() {
+        let rig = setup(&[], &[LG]);
+        fs::remove_file(rig.dir.join("games.txt")).unwrap();
+        steam_games(&rig, &[(730, "Counter-Strike 2", "cs2.exe"), (1145350, "Hades II", "Hades2.exe")]);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        assert!(scanning(&e), "the scan runs from the start");
+        assert_eq!(None, timer(LATER), "and isn't run again half a minute later");
+        assert_eq!(
+            games_file(&[]),
+            crate::testkit::text_of(&rig.dir.join("games.txt")),
+            "the list, empty so far"
+        );
+        e.sync_due = false;
+        rig.lines();
+
+        e.posted(tray::SCANNED, 0);
+        assert!(!scanning(&e) && e.scanning.is_none(), "done, and its thread with it");
+        let cs2 = format!("{:<35} # Steam: Counter-Strike 2", "cs2.exe");
+        let hades = format!("{:<35} # Steam: Hades II", "hades2.exe");
+        assert_eq!(
+            games_file(&[&cs2, &hades]),
+            crate::testkit::text_of(&rig.dir.join("games.txt")),
+            "by note"
+        );
+        let said = said();
+        assert!(
+            said.len() == 1
+                && said[0].starts_with("Found 2 new games: ")
+                && said[0].contains("Steam: Counter-Strike 2")
+                && said[0].contains("Steam: Hades II"),
+            "{said:?}"
+        );
+        assert!(e.sync_due, "the flyout is told");
+        assert!(rig.lines().is_empty(), "no game runs: display.log has nothing to say");
+        assert!(!rig.dir.join("error.log").exists());
+    }
+
+    // The C# MergeFound: a game found that is on neither list is added under its launcher's note; one on the list
+    // "added by hand" (or with no note) is given that note; a game on the never list stays there; anything else the
+    // user wrote stays as written. Only a change saves, and the C# SaveList writes the whole file again (its
+    // explanation, the games by note, the never list), so a comment of the user's is not kept by a save.
+    #[test]
+    fn a_later_start_scans_after_half_a_minute_and_keeps_what_the_user_chose() {
+        let rig = setup(
+            &[
+                "hades2.exe # added by hand",
+                "-cs2.exe",
+                "# my own comment",
+                "portal2.exe # My own name",
+            ],
+            &[LG],
+        );
+        let installed = [
+            (730, "Counter-Strike 2", "cs2.exe"),
+            (1145350, "Hades II", "Hades2.exe"),
+            (620, "Portal 2", "portal2.exe"),
+            (588650, "Dead Cells", "deadcells.exe"),
+        ];
+        steam_games(&rig, &installed);
+        run(&[(4120, "deadcells.exe", 0.1, None)]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        assert!(!scanning(&e), "not at the start");
+        assert_eq!(Some(30_000), timer(LATER), "but half a minute later");
+
+        e.on_timer(LATER);
+        assert_eq!(None, timer(LATER), "once");
+        assert!(scanning(&e));
+        e.posted(tray::SCANNED, 0);
+        let lines = [
+            format!("{:<35} # My own name", "portal2.exe"),
+            format!("{:<35} # Steam: Dead Cells", "deadcells.exe"),
+            format!("{:<35} # Steam: Hades II", "hades2.exe"),
+            String::new(),
+            "# Never switch HDR for these:".to_string(),
+            "-cs2.exe".to_string(),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let file = rig.dir.join("games.txt");
+        assert_eq!(games_file(&lines), crate::testkit::text_of(&file));
+        assert_eq!(
+            vec!["Found 1 new game: Steam: Dead Cells"],
+            said(),
+            "said, though the scan was a quiet one"
+        );
+        assert_eq!(vec![true], rig.hdr(), "a game found running gets its HDR at once");
+        assert_eq!(
+            vec![
+                "scan-detected pid=4120 exe=deadcells ageMs=100 ageFrom=start-time scanEveryMs=250 hdrListed=yes profiled=no exitWatched=yes running=1 steamPending=no graceRunning=no",
+                "launch game=deadcells from=process steamStartedIt=no othersRunning=0 -> a new start: its notices are shown again if they come up",
+                r"hdr-on game=deadcells display=\\.\DISPLAY1 inOurMode=no -> on",
+                r"tracked pid=4120 exe=deadcells hdrSwitched=yes modeSwitched=no ours=- hdr=\\.\DISPLAY1:on:ours",
+                "grace-skip ours=- hdrOwned=1 hdrRunning=yes profiledRunning=no -> still needed by a running game",
+            ],
+            rig.lines(),
+            "as the C# app's Rescan writes it; the scan itself writes nothing"
+        );
+
+        // Nothing new: the file isn't written (the comment added since stays) and a quiet scan says nothing.
+        let text = crate::testkit::text_of(&file) + "# added since\r\n";
+        fs::write(&file, &text).unwrap();
+        e.scan_in_background(false);
+        e.posted(tray::SCANNED, 0);
+        assert_eq!(text, crate::testkit::text_of(&file));
+        assert!(said().is_empty());
+    }
+
+    #[test]
+    fn scan_for_games_runs_one_scan_at_a_time_and_says_when_nothing_is_new() {
+        let rig = setup(&[CS2], &[LG]);
+        steam_games(&rig, &[(730, "Counter-Strike 2", "cs2.exe")]);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        e.send(Command::ScanForGames);
+        let first = e.scanning.as_ref().map(|(thread, _)| thread.thread().id());
+        e.send(Command::ScanForGames);
+        assert!(first.is_some(), "a scan runs");
+        assert_eq!(
+            first,
+            e.scanning.as_ref().map(|(thread, _)| thread.thread().id()),
+            "and a second waits for none"
+        );
+        assert!(scanning(&e), "the flyout shows it");
+        e.posted(tray::SCANNED, 0);
+        assert_eq!(vec!["No new games found."], said());
+        assert!(!scanning(&e));
+        e.posted(tray::SCANNED, 0);
+        assert!(said().is_empty(), "a word from a scan that is over does nothing");
+        assert_eq!(
+            CS2,
+            crate::testkit::text_of(&rig.dir.join("games.txt")),
+            "nothing changed, nothing saved"
+        );
+    }
+
+    #[test]
+    fn a_game_is_noticed_while_the_scan_runs() {
+        let rig = setup(&[CS2], &[LG]);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        rig.lines();
+        e.send(Command::ScanForGames);
+        run(&[(4120, "cs2.exe", 0.1, None)]);
+        e.on_timer(SCAN);
+        assert!(scanning(&e), "the scan isn't done");
+        assert_eq!(
+            Some("cs2"),
+            e.snapshot().live.game.as_deref(),
+            "but the game is seen at the next look"
+        );
+        assert_eq!(vec![true], rig.hdr());
+        e.posted(tray::SCANNED, 0);
+    }
+
+    #[test]
+    fn exit_while_the_scan_runs_leaves_the_list_as_it_was() {
+        let rig = setup(&[CS2], &[LG]);
+        steam_games(&rig, &[(1145350, "Hades II", "Hades2.exe")]);
+        run(&[]);
+        let mut e = Engine::start(rig.app);
+        let file = rig.dir.join("games.txt");
+        let before = crate::testkit::text_of(&file);
+        e.send(Command::ScanForGames);
+        e.exit();
+        assert!(
+            TIMERS.with_borrow(|timers| timers.is_empty()),
+            "no timer is left, the later scan's neither"
+        );
+        // Windows ends the scan's thread with the process; here it ends on its own, and nothing hears of it.
+        let (thread, _) = e.scanning.take().unwrap();
+        assert_eq!(1, thread.join().unwrap().len(), "it found Hades II");
+        assert_eq!(
+            before,
+            crate::testkit::text_of(&file),
+            "only the UI thread writes the list, and it has stopped"
+        );
+        assert!(said().is_empty());
     }
 
     // ---- Steam's Play ----
