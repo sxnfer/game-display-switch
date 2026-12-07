@@ -301,8 +301,23 @@ impl Palette {
     }
 }
 
+/// What a caution bar is filled with (WinUI's SystemFillColorCautionBackground); in high contrast the window's
+/// own colour.
+pub fn caution_fill(p: &Palette) -> Colour {
+    match p.mode {
+        Kind::HighContrast => p.surface,
+        Kind::Light => rgb(0xFF, 0xF4, 0xCE),
+        Kind::Dark => rgb(0x43, 0x35, 0x19),
+    }
+}
+
+// The picture of the screen on a game's page: dark in every mode, as a screen is, with its lines in white.
+pub const SCREEN: Colour = rgb(0x0B, 0x0B, 0x0D);
+pub const SCREEN_LINE: Colour = argb(0xCCFF_FFFF);
+pub const SCREEN_STRIPE: Colour = argb(0x14FF_FFFF);
+
 const BLACK: Colour = rgb(0, 0, 0);
-const WHITE: Colour = rgb(255, 255, 255);
+pub const WHITE: Colour = rgb(255, 255, 255);
 const NIGHT_SKY: SystemColours = SystemColours {
     window: BLACK,
     window_text: WHITE,

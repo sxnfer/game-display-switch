@@ -181,6 +181,12 @@ fn main() {
     let app = APP.get_or_init(|| App { data, guard, log, owned });
     std::panic::set_hook(Box::new(on_panic));
 
+    // Draws the flyout over made-up state into a PNG (ui/render.rs): checks its look. No lock, no icon, no files.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--render-flyout") {
+        std::process::exit(ui::render(&args));
+    }
+
     // --updated: started by the old version during an update. Wait for it to exit instead of giving up.
     let patience = if args.iter().any(|a| a == "--updated") { 15000 } else { 0 };
     // SAFETY: a constant name and no security attributes; the handle is kept for the life of the process.
