@@ -19,6 +19,8 @@ concurrency:
 jobs:
   rust:
     runs-on: windows-latest
+    # A full run takes about 8 minutes; a test that hangs must not hold a runner for the default 6 hours.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: rust
