@@ -96,14 +96,8 @@ impl Games {
         if !file.is_file() {
             self.save(file, guard);
         }
-        match guard::read_lines(file) {
-            Ok(lines) => *self = Games::parse(&lines),
-            // Why: the C# app logs "access denied" and stays quiet about a file that is busy. Rust files a sharing
-            // violation (Windows error 32) under neither or under PermissionDenied, depending on its version.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.raw_os_error() != Some(32) => {
-                guard.error(&format!("Couldn't read {}", file.display()), &e.to_string());
-            }
-            Err(_) => {}
+        if let Some(lines) = read_list(file, guard) {
+            *self = Games::parse(&lines);
         }
     }
 
@@ -153,6 +147,21 @@ impl Games {
             ),
             None => line,
         }
+    }
+}
+
+/// One of the app's lists, as the C# app reads them. None if it can't be read just now (it is being saved): the
+/// next change to the file reads it again.
+pub fn read_list(file: &Path, guard: &Guard) -> Option<Vec<String>> {
+    match guard::read_lines(file) {
+        Ok(lines) => Some(lines),
+        // Why: the C# app logs "access denied" and stays quiet about a file that is busy. Rust files a sharing
+        // violation (Windows error 32) under neither or under PermissionDenied, depending on its version.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.raw_os_error() != Some(32) => {
+            guard.error(&format!("Couldn't read {}", file.display()), &e.to_string());
+            None
+        }
+        Err(_) => None,
     }
 }
 
@@ -291,7 +300,7 @@ mod watch_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::prop::{self, Gen, DIGITS, LOWER};
     use crate::testkit::{text_of, TempDir};
@@ -314,7 +323,7 @@ mod tests {
     }
 
     /// An exe's name as the app keeps it: lower case, no .exe, nothing a path or a note is made of.
-    fn exe_name(g: &mut Gen) -> String {
+    pub(crate) fn exe_name(g: &mut Gen) -> String {
         let ends = format!("{LOWER}{DIGITS}");
         let s = g.text(&ends, 1, 1) + &g.text(&format!("{ends}_-. "), 0, 10) + &g.text(&ends, 1, 1);
         if s.ends_with(".exe") {
@@ -325,7 +334,7 @@ mod tests {
     }
 
     /// A game's exe as someone might type it: any case, with or without .exe, perhaps in quotes.
-    fn spelled(g: &mut Gen, name: &str) -> String {
+    pub(crate) fn spelled(g: &mut Gen, name: &str) -> String {
         let cased: String = name.chars().map(|c| if g.one_in(3) { c.to_ascii_uppercase() } else { c }).collect();
         let s = cased + g.pick(&[".exe", ".exe", ".EXE", ".Exe", ""]);
         if g.one_in(5) {
