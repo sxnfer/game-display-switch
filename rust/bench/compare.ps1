@@ -3,11 +3,13 @@
 #
 #   pwsh rust/bench/compare.ps1                 the full measurement: 3 runs, 10-minute idle windows (about 2 hours)
 #   pwsh rust/bench/compare.ps1 -Quick          a trial: 1 run, 60-second windows (figures are not for the report)
+#   -SmallExe <path>                            also reports a second Rust exe built for size (opt-level "z"): its size,
+#                                               start-up and process-list look, to show what the smaller build costs
 #
 # For a CI runner or a VM. The C# build can only use the real %AppData%\HdrSwitch and HKCU\Software\HDR Switch, so
 # this script moves that folder aside first and puts it back at the end; the Rust build runs with HDRSWITCH_DATA
 # pointing at a temporary folder and never touches either. It refuses to run outside CI unless told to.
-param([int]$Runs = 3, [int]$IdleSeconds = 600, [int]$MemoryAt = 300, [int]$Starts = 5, [switch]$Quick, [switch]$OnMyOwnMachine)
+param([int]$Runs = 3, [int]$IdleSeconds = 600, [int]$MemoryAt = 300, [int]$Starts = 5, [switch]$Quick, [switch]$OnMyOwnMachine, [string]$SmallExe = '')
 $ErrorActionPreference = 'Stop'
 if ($Quick) { $Runs = 1; $IdleSeconds = 60; $MemoryAt = 30; $Starts = 3 }
 if (-not $env:CI -and -not $OnMyOwnMachine) { throw 'This starts the C# build, which uses your real settings folder. Run it on CI or in a VM, or pass -OnMyOwnMachine (the folder is moved aside and put back).' }
@@ -53,6 +55,7 @@ function Start-Side($side) {
 }
 
 $rows = [System.Collections.Generic.List[object]]::new()
+$small = [System.Collections.Generic.List[string]]::new()
 function Note([string]$metric, [string]$unit, [string]$build, [double]$value, [bool]$lowerIsBetter = $true) {
     $rows.Add([pscustomobject]@{ Metric = $metric; Unit = $unit; Build = $build; Value = $value; Lower = $lowerIsBetter })
     Write-Host ("  {0,-46} {1,-5} {2,12} {3}" -f $metric, $build, ([math]::Round($value, 3)), $unit)
@@ -139,6 +142,16 @@ try {
         Write-Host ""; Write-Host "== run $run of $Runs, the process-list look"
         Measure-Scan
     }
+    if ($SmallExe -and (Test-Path $SmallExe)) {
+        Write-Host ""; Write-Host "== the Rust build made for size"
+        $small.Add("Size: $('{0:N0}' -f (Get-Item $SmallExe).Length) bytes (the normal Rust build: $('{0:N0}' -f (Get-Item $rustExe).Length); C#: $('{0:N0}' -f (Get-Item $csExe).Length)).")
+        $ups = @(); for ($i = 0; $i -lt 5; $i++) { Stop-All; $side = New-Side 'Rust'; $side.Exe = $SmallExe; $p = Start-Side $side; $line = Wait-Line $side.Log ' start version=' 1 30 | Select-Object -First 1; if ($line) { $ups += ((Time-Of $line) - $p.StartTime).TotalMilliseconds }; Stop-All }
+        $small.Add("Start-up, median of $($ups.Count): $('{0:N1}' -f (Median $ups)) ms.")
+        $out = Join-Path $work 'scan-small.txt'; $old = $env:HDRSWITCH_DATA; $env:HDRSWITCH_DATA = (Join-Path $work 'scan-data')
+        try { $p = Start-Process $SmallExe -ArgumentList '--bench-scan', $out -PassThru; [void]$p.WaitForExit(300000) } finally { if ($null -ne $old) { $env:HDRSWITCH_DATA = $old } else { Remove-Item Env:HDRSWITCH_DATA -ErrorAction SilentlyContinue } }
+        if (Test-Path $out) { $small.Add("One look at the process list: $((Get-Content $out -Raw).Trim()) µs.") }
+        $small | ForEach-Object { Write-Host "  $_" }
+    }
 } finally {
     Stop-All
     Remove-Item $csData -Recurse -Force -ErrorAction SilentlyContinue
@@ -173,6 +186,7 @@ foreach ($g in ($rows | Group-Object { "$($_.Metric)|$($_.Unit)" } | Sort-Object
     $detail.Add("| $($first.Metric) | $(($c | ForEach-Object { & $fmt $_ }) -join ' / ') | $(($r | ForEach-Object { & $fmt $_ }) -join ' / ') | $($first.Unit) |")
 }
 $md.Add(''); $md.Add('## Every run'); $md.Add(''); $md.Add('| Measure | C# runs | Rust runs | Unit |'); $md.Add('| --- | --- | --- | --- |'); $detail | ForEach-Object { $md.Add($_) }
+if ($small.Count) { $md.Add(''); $md.Add('## The Rust build made for size (`opt-level = "z"`), for comparison'); $md.Add(''); $small | ForEach-Object { $md.Add("- $_") } }
 $md.Add(''); $md.Add('## How each figure is taken'); $md.Add('')
 $md.Add('- **Size**: the release exe on disk.')
 $md.Add('- **Start-up**: from the process''s start time to the timestamp of its `start` line in `display.log`, which both builds write once the tray icon is registered. The file cache is warm (the exe was just built), so this is a warm start.')

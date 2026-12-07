@@ -68,13 +68,19 @@ jobs:
       - name: Build the Rust app
         working-directory: rust
         run: cargo build --release
+      - name: Build the Rust app for size too (a comparison point, not what ships)
+        working-directory: rust
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+        run: cargo build --release --target-dir target/small
       - name: Build the C# app
         shell: cmd
         run: call build.cmd
       - name: Measure
         shell: pwsh
         run: |
-          if ((Get-Content rust/bench/mode -Raw).Trim() -eq 'full') { ./rust/bench/compare.ps1 } else { ./rust/bench/compare.ps1 -Quick }
+          $small = Join-Path $PWD 'rust/target/small/release/HdrSwitch.exe'
+          if ((Get-Content rust/bench/mode -Raw).Trim() -eq 'full') { ./rust/bench/compare.ps1 -SmallExe $small } else { ./rust/bench/compare.ps1 -Quick -SmallExe $small }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
