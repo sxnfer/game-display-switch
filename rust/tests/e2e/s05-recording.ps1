@@ -26,7 +26,9 @@ function Play-Through([string]$log) {
     $r = Start-Rec $obs 60; Start-Sleep -Milliseconds 1500
     $g = Start-Game 4; [void]$g.WaitForExit(8000); Start-Sleep -Seconds 5
     $r.Kill(); Start-Sleep -Seconds 2
-    $g = Start-Game 3; Start-Sleep -Milliseconds 1500; $r = Start-Rec $obs 60; Start-Sleep -Milliseconds 1500; $r.Kill(); [void]$g.WaitForExit(6000); Start-Sleep -Seconds 5
+    # The game outlives the recorder by two seconds: at three it closed in the same instant the recorder was stopped,
+    # and which of the two a build noticed first was chance.
+    $g = Start-Game 5; Start-Sleep -Milliseconds 1500; $r = Start-Rec $obs 60; Start-Sleep -Milliseconds 1500; $r.Kill(); [void]$g.WaitForExit(8000); Start-Sleep -Seconds 5
     Read-Log $log
 }
 try {

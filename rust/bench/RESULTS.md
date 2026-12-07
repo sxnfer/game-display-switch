@@ -61,3 +61,29 @@ Written by `rust/bench/compare.ps1`. Both release builds ran on the same machine
 - **CPU**: the process's own processor time over the window, as a share of one core. Windows counts it in steps of 15.6 ms.
 - **One look at the process list**: the Rust build's `--bench-scan`; for the C# build, its own `Proc.Snapshot(list)` called 10,000 times from compiled code after loading the unchanged exe as a library.
 - **Detection**: from the stand-in game's process start time to the build's `hdr-on` line. With no HDR display that line says the switch was skipped; it is written at the moment the HDR call would be made.
+
+## Detection, measured again with 120 starts per build
+
+The table above has 15 game starts per build, and each one lands anywhere in the 250 ms between two looks, so 15 cannot tell 108 ms from 152 ms. `compare.ps1 -DetectOnly 120` (same runner type, commit `0c0bc9c` plus this script) took 120 starts per build in two rounds of 60:
+
+| | C# | Rust |
+| --- | ---: | ---: |
+| Game start to the HDR call, mean of 120 | 129.5 ms | 138.6 ms |
+| ... medians of the two rounds | 108.5 / 122.9 ms | 137.6 / 154.2 ms |
+| The game's age when the look found it (the app's own `ageMs`), mean | 115.4 ms | 134.0 ms |
+| From finding it to the HDR call, median | 2 ms | 2 ms |
+
+The standard error of each mean is about 7 ms, so the 9 ms between the two builds is well inside chance (a look every 250 ms gives 125 ms on average whatever the build). Once a game is found, both builds reach the HDR call in about 2 ms. **Detection is a tie**; the look interval decides it, not the language.
+
+## Where the Rust build loses, and why
+
+- **Size of the exe: 1.95 MB against 305 KB (6.4 times larger).** A real loss, and it stays. The C# exe holds only its own compiled code: the .NET Framework that runs it, with WinForms, GDI+, JSON, HTTP and RSA, is part of Windows. The Rust exe carries everything it uses: its standard library, the flyout drawn by hand on Direct2D and DirectWrite, the hand-written JSON reader and update checks, and every generic function compiled for each type it is used with. Built for size instead of speed it is 1.35 MB (still 4.4 times larger) and no slower to start or to look at the process list, so that setting is worth taking if size matters; it will not get near the C# figure.
+- **CPU with a game running: 0.14 % against 0.13 % of one core.** Not a real difference. Windows counts processor time in steps of 15.6 ms; over the 600 s window the medians are six such steps apart (859 ms against 766 ms), and the three runs of each build overlap (Rust 641 to 938 ms, C# 609 to 859 ms). Both builds do the same thing once a second, one look at the process list, which costs the same in both (271 µs against 274 µs).
+- **Detection: 152 ms against 108 ms in the table.** Chance, as the section above shows.
+
+## What was not measured
+
+- A cold start (nothing in the file cache): the figures are warm starts. The first C# start of the run took 271 ms against 94 to 98 ms for the later ones; the Rust build's first took 33 ms.
+- Memory after the flyout has been opened: neither build's flyout was opened during these windows. In the end-to-end run the Rust build had 9.6 MB of private bytes with the flyout opened and hidden again; the C# figure for the same state was not taken.
+- Anything on a PC with an HDR display, an NVIDIA card or a real game: the runner has none, so no real switch happens in either build.
+
