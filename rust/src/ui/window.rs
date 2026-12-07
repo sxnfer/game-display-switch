@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use super::access::{self, WM_ACCESS};
+use super::access::{self, WM_ACCESS, WM_ACCESS_CALL};
 use super::colour::{self, Palette};
 use super::flyout::{Flyout, Key, Launch, Measure};
 use super::motion;
@@ -333,8 +333,8 @@ fn run(work: &mut dyn FnMut(&mut Window)) -> bool {
 }
 
 /// A look at the flyout for a screen reader's question, if this is its window and the flyout is free: "not
-/// connected" once the window has gone (or from another thread), E_FAIL while the flyout is in the middle of
-/// something. Nothing is changed and nothing is called out while it looks.
+/// connected" once the window has gone, E_FAIL while the flyout is in the middle of something. Always on the UI
+/// thread (`access.rs` brings every call there). Nothing is changed and nothing is called out while it looks.
 pub fn read<R>(hwnd: HWND, look: impl FnOnce(&Flyout) -> R) -> windows::core::Result<R> {
     use windows::Win32::Foundation::{CO_E_OBJNOTCONNECTED, E_FAIL};
     WINDOW.with(|cell| {
@@ -839,6 +839,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         // the object reads nothing of its state. Other objects (the window's frame) are Windows' own.
         if msg == WM_GETOBJECT && lparam.0 as i32 == OBJID_CLIENT.0 {
             return Some(access::answer(hwnd, wparam));
+        }
+        // A screen reader's call, brought from COM's worker thread: it looks at the state itself, shared.
+        if msg == WM_ACCESS_CALL {
+            access::run_waiting();
+            return Some(LRESULT(0));
         }
         if let Some(r) = test_message(msg, wparam) {
             return r;

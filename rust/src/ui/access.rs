@@ -5,29 +5,36 @@
 //! siblings – comes from Windows' own object for the window, as WinForms' `ControlAccessibleObject` gets it.
 //!
 //! The object holds no state of the flyout's and never keeps it borrowed: a call that arrives while the flyout is
-//! busy, after the window has gone, or on another thread is refused with an HRESULT, never a panic. What a screen
+//! busy or after the window has gone is refused with an HRESULT, never a panic. What a screen
 //! reader asks the flyout to do (a default action, a selection) is queued and done from the window's own message,
 //! after the call has returned, as the C# flyout does it with `BeginInvoke`.
 //!
 //! Made with `windows::core::implement_decl!`, not `#[implement]`: that attribute's expansion names the
-//! `windows_core` crate, which would have to become a dependency of its own. The declared object is agile, so an
-//! in-process caller on another thread reaches it directly; it finds no flyout there and is told so.
+//! `windows_core` crate, which would have to become a dependency of its own. The declared object is always agile
+//! (it hands out the free-threaded marshaler), so COM runs a call from another process – every screen reader's –
+//! on an RPC worker thread, not in the UI thread's apartment. Each call is therefore carried to the UI thread with
+//! SendMessage (`on_ui_thread`) and runs there, where the flyout lives, while the caller's thread waits.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use windows::core::{implement_decl, Error, IUnknownImpl, Interface, Result, BSTR, GUID, PCWSTR};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CO_E_OBJNOTCONNECTED, E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{IDispatch, IDispatch_Impl, ITypeInfo, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::{VARIANT, VT_EMPTY, VT_I4};
 use windows::Win32::UI::Accessibility::{CreateStdAccessibleObject, IAccessible, IAccessible_Impl, LresultFromObject, NotifyWinEvent};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, OBJID_CLIENT, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, SendMessageW, OBJID_CLIENT, WM_APP};
 
 use super::flyout::{navigate, Asked, Child, FIRST_CHILD, LAST_CHILD};
 use super::layout::ROLE_DIALOG;
 
 /// Posted to the window when a screen reader asked for something: done from there, outside the call.
 pub const WM_ACCESS: u32 = WM_APP + 1;
+/// Sent to the window by a COM worker thread: run the waiting call (`run_waiting`).
+pub const WM_ACCESS_CALL: u32 = WM_APP + 2;
 
 /// The panel's name (the C# `PanelAccess.Name`).
 const NAME: &str = "Display Switch";
@@ -74,15 +81,45 @@ pub fn panic_next() {
     PANIC_NEXT.set(true);
 }
 
-/// Every method's body. A panic is logged and answered with E_FAIL: it never unwinds into the caller (D-011).
-fn guarded<R>(work: impl FnOnce() -> Result<R>) -> Result<R> {
-    crate::carry_on(|| {
-        if PANIC_NEXT.take() {
-            panic!("a panic in the flyout's accessible object, asked for by HdrSwitch.TestPanic");
-        }
-        work()
-    })
-    .unwrap_or_else(|| Err(E_FAIL.into()))
+/// A call waiting for the UI thread: the address of a `&mut dyn FnMut()` on the waiting thread's stack, 0 when
+/// none. A message carries no pointer, so a message sent by another program can at most run a waiting call early,
+/// while its thread still waits.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// One waiting call at a time: COM may bring several at once on its worker threads.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The window's `WM_ACCESS_CALL`: runs the waiting call, on the UI thread.
+pub fn run_waiting() {
+    let at = WAITING.swap(0, Ordering::SeqCst);
+    if at != 0 {
+        // SAFETY: set by `on_ui_thread`, whose thread is blocked in SendMessageW until this returns; swapped to 0,
+        // so it runs once.
+        unsafe { (*(at as *mut &mut dyn FnMut()))() };
+    }
+}
+
+/// Runs work on the window's (UI) thread and hands back its result. The object is agile (`implement_decl!` has
+/// no other kind), so COM runs a call from another process on one of its worker threads; the flyout lives on the
+/// UI thread only. None: the window has gone.
+fn on_ui_thread<R>(hwnd: HWND, work: impl FnOnce() -> R) -> Option<R> {
+    // SAFETY: plain calls; a window that is gone gives thread 0.
+    let (owner, me) = unsafe { (GetWindowThreadProcessId(hwnd, None), GetCurrentThreadId()) };
+    if owner == 0 {
+        return None;
+    }
+    if owner == me {
+        return Some(work());
+    }
+    let (mut work, mut result) = (Some(work), None);
+    let mut call = || result = work.take().map(|w| w());
+    let mut call: &mut dyn FnMut() = &mut call;
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    WAITING.store(&mut call as *mut &mut dyn FnMut() as usize, Ordering::SeqCst);
+    // SAFETY: a message with no pointer in it; it returns once the UI thread has handled it (or the window is
+    // gone, and then the call is taken back below before its frame ends).
+    unsafe { SendMessageW(hwnd, WM_ACCESS_CALL, None, None) };
+    WAITING.store(0, Ordering::SeqCst);
+    result
 }
 
 /// A child id: VT_I4, or VT_EMPTY for the object itself (as WinForms takes a missing one).
@@ -107,6 +144,21 @@ implement_decl! { impl Access as Access_Impl: [IAccessible] }
 impl Access {
     fn hwnd(&self) -> HWND {
         HWND(self.hwnd as *mut c_void)
+    }
+
+    /// Every method's body, run on the UI thread. A panic is logged and answered with E_FAIL: it never unwinds
+    /// into the caller (D-011). "Not connected" once the window has gone.
+    fn guarded<R>(&self, work: impl FnOnce() -> Result<R>) -> Result<R> {
+        let run = || {
+            crate::carry_on(|| {
+                if PANIC_NEXT.take() {
+                    panic!("a panic in the flyout's accessible object, asked for by HdrSwitch.TestPanic");
+                }
+                work()
+            })
+            .unwrap_or_else(|| Err(E_FAIL.into()))
+        };
+        on_ui_thread(self.hwnd(), run).unwrap_or_else(|| Err(CO_E_OBJNOTCONNECTED.into()))
     }
 
     /// The child a VARIANT names, as it is now; None: the object itself. A child id that is no longer there is
@@ -180,27 +232,27 @@ impl IDispatch_Impl for Access_Impl {
 impl IAccessible_Impl for Access_Impl {
     fn accParent(&self) -> Result<IDispatch> {
         // SAFETY: a call on a live COM object.
-        guarded(|| unsafe { self.standard()?.accParent() })
+        self.guarded(|| unsafe { self.standard()?.accParent() })
     }
 
     fn accChildCount(&self) -> Result<i32> {
-        guarded(|| super::window::read(self.hwnd(), |f| f.child_count()))
+        self.guarded(|| super::window::read(self.hwnd(), |f| f.child_count()))
     }
 
     /// Simple children: S_FALSE and no object, so the client asks the parent with the child id.
     fn get_accChild(&self, v: &VARIANT) -> Result<IDispatch> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             None => self.to_object().cast(),
             Some(_) => Err(Error::from_hresult(windows::Win32::Foundation::S_FALSE)),
         })
     }
 
     fn get_accName(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| Ok(text(self.child(v)?.map_or(Some(NAME.to_string()), |c| c.name).as_deref())))
+        self.guarded(|| Ok(text(self.child(v)?.map_or(Some(NAME.to_string()), |c| c.name).as_deref())))
     }
 
     fn get_accValue(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accValue(v) },
             Some(c) => Ok(text(c.value.as_deref())),
@@ -208,7 +260,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn get_accDescription(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accDescription(v) },
             Some(c) => Ok(text(c.description.as_deref())),
@@ -216,11 +268,11 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn get_accRole(&self, v: &VARIANT) -> Result<VARIANT> {
-        guarded(|| Ok(VARIANT::from(self.child(v)?.map_or(ROLE_DIALOG, |c| c.role) as i32)))
+        self.guarded(|| Ok(VARIANT::from(self.child(v)?.map_or(ROLE_DIALOG, |c| c.role) as i32)))
     }
 
     fn get_accState(&self, v: &VARIANT) -> Result<VARIANT> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accState(v) },
             Some(c) => Ok(VARIANT::from(c.state as i32)),
@@ -228,7 +280,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn get_accHelp(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accHelp(v) },
             Some(_) => Ok(BSTR::new()),
@@ -236,7 +288,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn get_accHelpTopic(&self, file: *mut BSTR, v: &VARIANT) -> Result<i32> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object, with the caller's out pointer.
             None => unsafe { self.standard()?.get_accHelpTopic(file, v) },
             Some(_) => {
@@ -250,7 +302,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn get_accKeyboardShortcut(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accKeyboardShortcut(v) },
             Some(_) => Ok(BSTR::new()),
@@ -258,16 +310,16 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn accFocus(&self) -> Result<VARIANT> {
-        guarded(|| Ok(VARIANT::from(super::window::read(self.hwnd(), |f| f.focused_child())?)))
+        self.guarded(|| Ok(VARIANT::from(super::window::read(self.hwnd(), |f| f.focused_child())?)))
     }
 
     fn accSelection(&self) -> Result<VARIANT> {
         // SAFETY: a call on a live COM object.
-        guarded(|| unsafe { self.standard()?.accSelection() })
+        self.guarded(|| unsafe { self.standard()?.accSelection() })
     }
 
     fn get_accDefaultAction(&self, v: &VARIANT) -> Result<BSTR> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object.
             None => unsafe { self.standard()?.get_accDefaultAction(v) },
             Some(c) => Ok(text(c.default_action)),
@@ -275,7 +327,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn accSelect(&self, flags: i32, v: &VARIANT) -> Result<()> {
-        guarded(|| match id(v)? {
+        self.guarded(|| match id(v)? {
             // SAFETY: a call on a live COM object.
             0 => unsafe { self.standard()?.accSelect(flags, v) },
             _ => self.ask(v, Some(flags as u32)),
@@ -283,7 +335,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn accLocation(&self, x: *mut i32, y: *mut i32, w: *mut i32, h: *mut i32, v: &VARIANT) -> Result<()> {
-        guarded(|| match self.child(v)? {
+        self.guarded(|| match self.child(v)? {
             // SAFETY: a call on a live COM object, with the caller's out pointers.
             None => unsafe { self.standard()?.accLocation(x, y, w, h, v) },
             Some(c) => {
@@ -302,7 +354,7 @@ impl IAccessible_Impl for Access_Impl {
     /// From the panel: its first and last child here, every other way by Windows' object. From a child: nowhere,
     /// as WinForms' items answer.
     fn accNavigate(&self, dir: i32, start: &VARIANT) -> Result<VARIANT> {
-        guarded(|| {
+        self.guarded(|| {
             if self.child(start)?.is_some() {
                 return Ok(VARIANT::default());
             }
@@ -317,7 +369,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn accHitTest(&self, x: i32, y: i32) -> Result<VARIANT> {
-        guarded(|| match super::window::read(self.hwnd(), |f| f.child_at((x, y)))? {
+        self.guarded(|| match super::window::read(self.hwnd(), |f| f.child_at((x, y)))? {
             Some(n) => Ok(VARIANT::from(n)),
             // SAFETY: a call on a live COM object: the panel itself when inside it, else nothing.
             None => unsafe { self.standard()?.accHitTest(x, y) },
@@ -325,7 +377,7 @@ impl IAccessible_Impl for Access_Impl {
     }
 
     fn accDoDefaultAction(&self, v: &VARIANT) -> Result<()> {
-        guarded(|| match id(v)? {
+        self.guarded(|| match id(v)? {
             // SAFETY: a call on a live COM object.
             0 => unsafe { self.standard()?.accDoDefaultAction(v) },
             _ => self.ask(v, None),
@@ -334,10 +386,10 @@ impl IAccessible_Impl for Access_Impl {
 
     // Names and values aren't set from outside: accepted and ignored, as WinForms' items do.
     fn put_accName(&self, v: &VARIANT, _: &BSTR) -> Result<()> {
-        guarded(|| self.child(v).map(|_| ()))
+        self.guarded(|| self.child(v).map(|_| ()))
     }
 
     fn put_accValue(&self, v: &VARIANT, _: &BSTR) -> Result<()> {
-        guarded(|| self.child(v).map(|_| ()))
+        self.guarded(|| self.child(v).map(|_| ()))
     }
 }
