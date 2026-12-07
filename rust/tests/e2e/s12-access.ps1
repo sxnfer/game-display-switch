@@ -5,4 +5,4 @@ $body = Start-Process (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-
 $done = $body.WaitForExit(240000)
 if (-not $done) { try { $body.Kill() } catch {} }
 if (Test-Path $tsv) { Get-Content $tsv | ForEach-Object { $c = $_ -split "`t", 4; $Results.Add([pscustomobject]@{ Id = $c[1]; Ok = $c[0] -eq 'ok'; What = $c[2]; Evidence = $c[3] }) } }
-Check 'u4.0' ($done -and (Test-Path $tsv)) 'the screen reader checks ran to their end within 4 minutes' "ended in time: $done; the last '..' line above says how far it got"
+Check 'u4.0' ($done -and $body.ExitCode -eq 0 -and (Test-Path $tsv)) 'the screen reader checks ran to their end within 4 minutes' "ended in time: $done; exit code: $(if ($done) { $body.ExitCode }); the last '..' line above says how far it got"
