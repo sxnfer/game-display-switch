@@ -37,7 +37,7 @@ $csLat = if ($csDet) { [int]((Get-Time $csDet) - $t0).TotalMilliseconds } else {
 Write-Host "         C# latency on the same machine: $csLat ms; $csDet"
 $rust | Set-Content (Join-Path $Out 's02a.rust.display.log'); $csLines | Set-Content (Join-Path $Out 's02a.cs.display.log')
 # Lines only a later slice writes (the resolution slice's start-up revert) are left out of the comparison.
-$later = @('startup-revert')
+$later = @()
 $from = { param($l) $i = 0; for (; $i -lt $l.Count; $i++) { if ($l[$i] -match ' scan-rate | scan-detected ') { break } }; if ($i -lt $l.Count) { $l[$i..($l.Count - 1)] } else { @() } }
 $sr = @(Get-Shape (& $from $rust) $later); $sc = @(Get-Shape (& $from $csLines) $later)
 $names = { param($s) ($s | ForEach-Object { ($_ -split ' ')[0] }) -join ' ' }

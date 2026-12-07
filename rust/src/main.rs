@@ -1,8 +1,9 @@
 //! Display Switch (formerly HDR Switch): a tiny tray app. Windows HDR turns on while a game from your list runs
 //! and goes back to SDR a few seconds after it closes. This is the Rust rewrite, so far its core: one copy at a
 //! time, the data folder, games.txt, the two logs, the tray icon, the switch itself (engine.rs), Steam's Play
-//! (steam.rs), the game scan (discover.rs) and the recording hold (recording.rs). The flyout, resolutions and
-//! brightness are still to come.
+//! (steam.rs), the game scan (discover.rs), the recording hold (recording.rs), the competitive resolution
+//! (resolution.rs, engine/modes.rs) with NVIDIA's scaling (nvidia.rs), and the SDR brightness per game
+//! (brightness.rs, engine/bright.rs). The flyout is still to be joined on.
 //!
 //! Plain logic (parsing, log lines, the icon's pixels) builds on every platform so its checks run anywhere;
 //! everything that calls Windows is behind `cfg(windows)`.
@@ -11,6 +12,7 @@
 // Elsewhere than Windows only the checks are built: `main` does nothing there, so the plain logic has no caller.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod brightness;
 mod clock;
 mod contract;
 mod data;
@@ -19,7 +21,9 @@ mod engine;
 mod games;
 mod guard;
 mod hdr;
+mod nvidia;
 mod recording;
+mod resolution;
 mod scan;
 mod steam;
 mod switchlog;
@@ -50,6 +54,10 @@ pub struct App {
     /// The displays whose HDR this app turned on: the engine's own list, copied here whenever it changes, so a
     /// thread that is ending the app on an error can switch them back without the engine.
     pub owned: Mutex<Vec<hdr::Display>>,
+    /// The competitive mode this app set, copied here the same way (D-031).
+    pub mode: Mutex<Option<resolution::Held>>,
+    /// The SDR brightness this app set (the display's id, the level before, the level set), copied here the same way.
+    pub bright: Mutex<Option<(String, i32, i32)>>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -61,7 +69,8 @@ pub fn app() -> &'static App {
 
 // ---- unexpected errors ----
 //
-// An unexpected error mustn't end the app with HDR, a competitive resolution or NVIDIA scaling left switched on.
+// An unexpected error mustn't end the app with HDR, a competitive resolution, NVIDIA scaling or an SDR brightness
+// left switched on.
 // On the UI thread, inside the message loop (clicks, timers, painting: nearly everything), it is logged and the
 // app carries on, with no crash dialog. Anywhere else the app can't carry on, so it is logged, what the app
 // switched is put back as far as that gets, and the process ends.
@@ -105,7 +114,7 @@ fn on_panic(info: &PanicHookInfo) {
 
 /// The process is about to end of an error: do what must not be left undone, as `exit` would. From any thread;
 /// runs once; never panics.
-// Why not through the UI thread, as the C# app tries first: the list of what to put back is shared (App::owned), so
+// Why not through the UI thread, as the C# app tries first: what to put back is shared (App::owned, App::mode, App::bright), so
 // this thread can do it at once, also when the UI thread is the one that is stuck.
 pub fn last_chance() {
     static DYING: AtomicBool = AtomicBool::new(false);
@@ -180,8 +189,15 @@ fn main() {
         guard::Guard::new(data.dir.join("error.log")),
         switchlog::SwitchLog::new(data.dir.join("display.log")),
     );
-    let owned = Mutex::new(Vec::new());
-    let app = APP.get_or_init(|| App { data, guard, log, owned });
+    let (owned, mode, bright) = (Mutex::new(Vec::new()), Mutex::new(None), Mutex::new(None));
+    let app = APP.get_or_init(|| App {
+        data,
+        guard,
+        log,
+        owned,
+        mode,
+        bright,
+    });
     std::panic::set_hook(Box::new(on_panic));
 
     // Draws the flyout over made-up state into a PNG (ui/render.rs): checks its look. No lock, no icon, no files.

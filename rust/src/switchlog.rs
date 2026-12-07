@@ -89,13 +89,11 @@ impl<T: Into<Val>> From<Option<T>> for Val {
 }
 
 /// A display mode as the log prints it: "2368x1332@240".
-#[allow(dead_code)] // until the engine has display modes
 pub fn mode(width: i32, height: i32, hz: i32) -> Val {
     Val(format!("{width}x{height}@{hz}"))
 }
 
 /// A display path as the log prints it, desktop, signal and scaling: "2368x1332>2560x1440/centred(2)".
-#[allow(dead_code)] // until the engine reads display paths
 pub fn picture(source: (i32, i32), target: (i32, i32), scaling: i32) -> Val {
     Val(format!(
         "{}x{}>{}x{}/{}",
@@ -105,6 +103,18 @@ pub fn picture(source: (i32, i32), target: (i32, i32), scaling: i32) -> Val {
         target.1,
         scaling_name(scaling)
     ))
+}
+
+impl From<crate::contract::Mode> for Val {
+    fn from(m: crate::contract::Mode) -> Val {
+        mode(m.width, m.height, m.hz)
+    }
+}
+
+impl From<crate::resolution::Picture> for Val {
+    fn from(p: crate::resolution::Picture) -> Val {
+        picture(p.source, p.target, p.scaling)
+    }
 }
 
 /// One pair of a line: `key=value`.
@@ -144,7 +154,6 @@ fn one_line(s: &str) -> String {
 }
 
 /// DISPLAYCONFIG_SCALING in words: what Windows says the display path does with the desktop.
-#[allow(dead_code)] // until the engine reads display paths
 pub fn scaling_name(scaling: i32) -> String {
     match scaling {
         1 => "identity(1)".to_string(),
@@ -158,7 +167,6 @@ pub fn scaling_name(scaling: i32) -> String {
 }
 
 /// The NVIDIA driver's scaling setting in words; -1 is "couldn't be read".
-#[allow(dead_code)] // until the engine reads NVIDIA's scaling
 pub fn nvidia_name(scaling: i32) -> String {
     match scaling {
         i32::MIN..=-1 => format!("unreadable({scaling})"),
@@ -170,7 +178,6 @@ pub fn nvidia_name(scaling: i32) -> String {
 }
 
 /// What ChangeDisplaySettingsEx answered, in words.
-#[allow(dead_code)] // until the engine sets display modes
 pub fn cds_name(code: i32) -> String {
     match code {
         0 => "ok(0)".to_string(),
@@ -208,7 +215,6 @@ impl SwitchLog {
 
     /// For something that can come round again and again (a switch retried by the once-a-second scan): the same
     /// line under the same key is written once a minute, a different one at once. Never panics.
-    #[allow(dead_code)] // until the engine retries a switch
     pub fn periodic(&self, key: &str, what: &str, pieces: &[String]) {
         let body = body(what, pieces);
         let mut last_of = self.last_of.lock().unwrap_or_else(PoisonError::into_inner);
