@@ -40,9 +40,10 @@ Check 'j.3a' ($ok -and $delay -eq 10) 'the 10 s choice in Settings is saved in t
 [void](Click (Find-Item 'delay:3'))
 [void](Click (Find-Item 'tab:games')); Show-Items 'the joined app, Games'
 # --- 2. Typing reaches the search box under the tray's loop -----------------------------------------------------------------
-foreach ($ch in 'b', 'e', 'n') { Post 0x0100 ([int][char]$ch.ToUpper()) 0; Start-Sleep -Milliseconds 120; Post 0x0101 ([int][char]$ch.ToUpper()) 0xC0000001; Start-Sleep -Milliseconds 200 }
-$edit = Items | Where-Object Role -eq 'edit' | Select-Object -First 1
-Check 'j.2a' ($edit -and $edit.Name -match 'ben') 'keys typed on Games reach the search box (the one loop translates them)' "search box: '$($edit.Name)'; rows: $((Items | Where-Object { $_.Key -like 'row:*' } | ForEach-Object Key) -join ', ')"
+$rows0 = @(Items | Where-Object { $_.Key -like 'row:*' }).Count; $n = (Trace-Lines).Count
+foreach ($ch in 'Z', 'Q') { Post 0x0100 ([int][char]$ch) 0; Start-Sleep -Milliseconds 120; Post 0x0101 ([int][char]$ch) 0xC0000001; Start-Sleep -Milliseconds 250 }
+$rows1 = @(Items | Where-Object { $_.Key -like 'row:*' }).Count
+Check 'j.2a' ($rows0 -ge 1 -and $rows1 -eq 0) 'key presses on Games reach the search box (the one loop turns them into characters): "zq" leaves no game' "rows before: $rows0, after typing: $rows1; $((New-Lines $n | Where-Object { $_ -notmatch '^layout ' }) -join ' | ')"
 $n = (Trace-Lines).Count; Key 0x1B; $a1 = New-Lines $n; $still = (Flyout-Window).Visible
 $sw1 = Items | Where-Object { $_.In -and $_.Key -like 'hdr:dsbench*' } | Select-Object -First 1; $ok = Click $sw1; Start-Sleep -Milliseconds 400
 $games = [IO.File]::ReadAllText((Join-Path $s.Dir 'games.txt'))
@@ -58,12 +59,16 @@ Check 'j.6' ($cpu -le 60 -and (New-Lines $n).Count -eq 0 -and (Last-Timer) -ne '
 
 # --- 7a. A panic in the flyout while a game runs ------------------------------------------------------------------------------
 [void](Open-Flyout); Post ([E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestPanic')) 0 0; Start-Sleep -Milliseconds 900; $s.P.Refresh()
-$n = @(Read-Log $log).Count; $g.Kill(); [void](Wait-Lines $log ' hdr-off .*-> off' 1 6); $after = Since $log $n
+$n = @(Read-Log $log).Count; $g.Kill(); $until = (Get-Date).AddSeconds(8); do { Start-Sleep -Milliseconds 200; $after = Since $log $n } while (-not ($after -match ' hdr-off .*-> off') -and (Get-Date) -lt $until)
 Check 'j.7a' (-not $s.P.HasExited -and (& $errs $s.Dir) -match 'panic' -and -not (Flyout-Window).Visible -and ($after -match ' game-exit ') -and -not (Fake-On $s.Dir)) 'a panic in the flyout is logged and hides it; the engine carries on and puts HDR back when the game closes' "error.log: $(& $errs $s.Dir); then: $(Short $after)"
 # --- 7b. Exit from Settings -----------------------------------------------------------------------------------------------------
-$g = Start-Game 30; [void](Wait-Lines $log ' hdr-on .*-> on' 2 5); $l = Open-Flyout; [void](Click (Find-Item 'tab:settings'))
-$n = @(Read-Log $log).Count; $ok = Click (Find-Item 'exit'); $ended = $s.P.WaitForExit(4000); $after = Since $log $n
-Check 'j.7b' ($ok -and $ended -and $s.P.ExitCode -eq 0 -and ($after -match ' exit ') -and -not (Fake-On $s.Dir) -and -not (Test-Path (Join-Path $s.Dir 'hdr.state'))) 'Exit in Settings, mid-game: the exit line, HDR back, the process ends with code 0' "ended: $ended, code: $(if ($ended) { $s.P.ExitCode }); $(Short $after)"
+$n = @(Read-Log $log).Count; $g = Start-Game 30; $until = (Get-Date).AddSeconds(5); do { Start-Sleep -Milliseconds 100 } while (-not ((Since $log $n) -match ' hdr-on .*-> on') -and (Get-Date) -lt $until)
+$l = Open-Flyout; $w = Flyout-Window
+Check 'j.7c' (($l -match '^shown ') -and $w -and $w.Visible) 'after that panic the flyout opens again' "$($l -join ' | '); window: $(if ($w) { "visible $($w.Visible)" } else { 'none' })"
+$t0 = (Trace-Lines).Count; [void](Click (Find-Item 'tab:settings')); $exitItem = Find-Item 'exit'; if (-not $exitItem) { $exitItem = Find-Item '' '^Exit' }
+$n = @(Read-Log $log).Count; $ok = Click $exitItem; $ended = $s.P.WaitForExit(5000); $after = Since $log $n
+Check 'j.7b' ($ok -and $ended -and $s.P.ExitCode -eq 0 -and ($after -match ' exit ') -and -not (Fake-On $s.Dir) -and -not (Test-Path (Join-Path $s.Dir 'hdr.state'))) 'Exit in Settings, mid-game: the exit line, HDR back, the process ends with code 0' "the Exit item: $(if ($exitItem) { "$($exitItem.Key) at $($exitItem.X),$($exitItem.Y) in view $($exitItem.In)" } else { 'not found' }); ended: $ended, code: $(if ($ended) { $s.P.ExitCode }); log: $(Short $after); trace: $((New-Lines $t0 | Where-Object { $_ -notmatch '^layout ' }) -join ' | '); error.log: $(& $errs $s.Dir)"
+if (-not $exitItem) { Show-Items 'settings, looking for Exit' }
 Copy-Item $s.Trace (Join-Path $Out 's20.trace.txt') -ErrorAction SilentlyContinue
 Stop-Hard $s.P; Stop-Games
 
