@@ -47,8 +47,19 @@ fn one_to_one<I: Iterator<Item = char>>(change: fn(char) -> I) -> impl Fn(char) 
     }
 }
 
-/// The sort key of .NET's StringComparer.OrdinalIgnoreCase: the text in upper case, compared UTF-16 unit by unit.
-fn ignore_case(s: &str) -> Vec<u16> {
+/// A running program's file name as the lists hold it: "Game.exe" → "game".
+pub fn lowered(exe: &str) -> String {
+    let lower = lower(exe);
+    lower.strip_suffix(".exe").map(str::to_string).unwrap_or(lower)
+}
+
+/// Lower case, one character for one, as .NET's ToLowerInvariant.
+pub fn lower(s: &str) -> String {
+    s.chars().map(one_to_one(char::to_lowercase)).collect()
+}
+
+/// The key of .NET's StringComparer.OrdinalIgnoreCase: the text in upper case, compared UTF-16 unit by unit.
+pub fn ignore_case(s: &str) -> Vec<u16> {
     let upper: String = s.chars().map(one_to_one(char::to_uppercase)).collect();
     upper.encode_utf16().collect()
 }
@@ -85,14 +96,8 @@ impl Games {
         if !file.is_file() {
             self.save(file, guard);
         }
-        match guard::read_lines(file) {
-            Ok(lines) => *self = Games::parse(&lines),
-            // Why: the C# app logs "access denied" and stays quiet about a file that is busy. Rust files a sharing
-            // violation (Windows error 32) under neither or under PermissionDenied, depending on its version.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.raw_os_error() != Some(32) => {
-                guard.error(&format!("Couldn't read {}", file.display()), &e.to_string());
-            }
-            Err(_) => {}
+        if let Some(lines) = read_list(file, guard) {
+            *self = Games::parse(&lines);
         }
     }
 
@@ -145,8 +150,157 @@ impl Games {
     }
 }
 
+/// One of the app's lists, as the C# app reads them. None if it can't be read just now (it is being saved): the
+/// next change to the file reads it again.
+pub fn read_list(file: &Path, guard: &Guard) -> Option<Vec<String>> {
+    match guard::read_lines(file) {
+        Ok(lines) => Some(lines),
+        // Why: the C# app logs "access denied" and stays quiet about a file that is busy. Rust files a sharing
+        // violation (Windows error 32) under neither or under PermissionDenied, depending on its version.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.raw_os_error() != Some(32) => {
+            guard.error(&format!("Couldn't read {}", file.display()), &e.to_string());
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Whether a batch of changes Windows reports for the data folder (FILE_NOTIFY_INFORMATION records, `bytes` long)
+/// means the lists are to be read again: a .txt file was written, made or renamed.
+// Why: the C# app's FileSystemWatcher watches "*.txt" for Changed, Created and Renamed, so the logs and the .state
+// files the app writes itself wake nothing. A batch that overflowed (no bytes) names no file: read again, to be sure.
+pub fn lists_changed(batch: &[u32], bytes: usize) -> bool {
+    const REMOVED: u32 = 2;
+    if bytes == 0 {
+        return true;
+    }
+    let mut at = 0;
+    loop {
+        // A record: the offset of the next one, what happened, the name's length in bytes, the name in UTF-16.
+        let (Some(&next), Some(&action), Some(&len)) = (batch.get(at), batch.get(at + 1), batch.get(at + 2)) else {
+            return false;
+        };
+        let units: Vec<u16> = (0..len as usize / 2)
+            .filter_map(|k| batch.get(at + 3 + k / 2).map(|word| (word >> (k % 2 * 16)) as u16))
+            .collect();
+        if action != REMOVED && String::from_utf16_lossy(&units).to_ascii_lowercase().ends_with(".txt") {
+            return true;
+        }
+        if next == 0 || next % 4 != 0 {
+            return false;
+        }
+        at += next as usize / 4;
+    }
+}
+
+/// Tells `changed` (on a thread of its own) whenever a list in the folder is saved. The thread sleeps inside
+/// Windows until something in the folder changes.
+#[cfg(windows)]
+pub fn watch(dir: &Path, changed: fn()) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // A folder is opened like a file, for listing, and shared with everyone who reads, writes and renames in it.
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(dir)?;
+    std::thread::Builder::new().spawn(move || {
+        let mut batch = [0u32; 2048]; // 8 KB, as FileSystemWatcher's own buffer
+        loop {
+            let mut bytes = 0u32;
+            // SAFETY: the buffer is whole 32-bit words, as the records need, and outlives the call, which only
+            // returns once Windows has filled it; `folder` stays open for the life of this thread.
+            let read = unsafe {
+                ReadDirectoryChangesW(
+                    HANDLE(folder.as_raw_handle()),
+                    batch.as_mut_ptr().cast(),
+                    size_of_val(&batch) as u32,
+                    false,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE,
+                    Some(&mut bytes),
+                    None,
+                    None,
+                )
+            };
+            if read.is_err() {
+                return; // the folder is gone: nothing left to watch
+            }
+            if lists_changed(&batch, bytes as usize) {
+                changed();
+            }
+        }
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+mod watch_tests {
+    use super::*;
+
+    /// One change as Windows reports it; `last` ends the batch.
+    fn record(action: u32, name: &str, last: bool) -> Vec<u32> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut words = vec![0, action, units.len() as u32 * 2];
+        words.extend(
+            units
+                .chunks(2)
+                .map(|pair| u32::from(pair[0]) | u32::from(*pair.get(1).unwrap_or(&0)) << 16),
+        );
+        words[0] = if last { 0 } else { words.len() as u32 * 4 };
+        words
+    }
+
+    #[test]
+    fn only_a_saved_list_reads_the_lists_again() {
+        const ADDED: u32 = 1;
+        const REMOVED: u32 = 2;
+        const MODIFIED: u32 = 3;
+        const RENAMED_TO: u32 = 5;
+        let changed = |records: &[Vec<u32>]| lists_changed(&records.concat(), records.concat().len() * 4);
+        assert!(changed(&[record(MODIFIED, "games.txt", true)]), "games.txt was saved in place");
+        assert!(
+            changed(&[record(RENAMED_TO, "games.txt", true)]),
+            "or swapped in from games.txt.tmp"
+        );
+        assert!(changed(&[record(ADDED, "Recorders.TXT", true)]), "any list, whatever its case");
+        assert!(
+            changed(&[record(MODIFIED, "display.log", false), record(MODIFIED, "games.txt", true)]),
+            "a list among other files"
+        );
+        assert!(
+            !changed(&[record(MODIFIED, "display.log", true)]),
+            "the app's own log wakes nothing"
+        );
+        assert!(
+            !changed(&[record(MODIFIED, "games.txt.tmp", false), record(ADDED, "hdr.state", true)]),
+            "nor do a save's .tmp and the .state files"
+        );
+        assert!(!changed(&[record(REMOVED, "games.txt", true)]), "a deleted list is not read");
+        assert!(lists_changed(&[0; 8], 0), "an overflowed batch names nothing: read again");
+        assert!(
+            !lists_changed(&[400, MODIFIED, 9000], 12),
+            "a batch that doesn't read as one is no change"
+        );
+    }
+
+    #[test]
+    fn a_running_programs_name_is_the_lists_name() {
+        assert_eq!("game", lowered("Game.exe"));
+        assert_eq!("game", lowered("GAME.EXE"));
+        assert_eq!("[system process]", lowered("[System Process]"));
+        assert_eq!("no.extension", lowered("No.Extension"));
+        assert_eq!("", lowered(""));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use crate::prop::{self, Gen, DIGITS, LOWER};
     use crate::testkit::{text_of, TempDir};
@@ -169,7 +323,7 @@ mod tests {
     }
 
     /// An exe's name as the app keeps it: lower case, no .exe, nothing a path or a note is made of.
-    fn exe_name(g: &mut Gen) -> String {
+    pub(crate) fn exe_name(g: &mut Gen) -> String {
         let ends = format!("{LOWER}{DIGITS}");
         let s = g.text(&ends, 1, 1) + &g.text(&format!("{ends}_-. "), 0, 10) + &g.text(&ends, 1, 1);
         if s.ends_with(".exe") {
@@ -180,7 +334,7 @@ mod tests {
     }
 
     /// A game's exe as someone might type it: any case, with or without .exe, perhaps in quotes.
-    fn spelled(g: &mut Gen, name: &str) -> String {
+    pub(crate) fn spelled(g: &mut Gen, name: &str) -> String {
         let cased: String = name.chars().map(|c| if g.one_in(3) { c.to_ascii_uppercase() } else { c }).collect();
         let s = cased + g.pick(&[".exe", ".exe", ".EXE", ".Exe", ""]);
         if g.one_in(5) {
