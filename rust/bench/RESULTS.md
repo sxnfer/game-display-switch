@@ -73,7 +73,7 @@ The table above has 15 game starts per build, and each one lands anywhere in the
 | The game's age when the look found it (the app's own `ageMs`), mean | 115.4 ms | 134.0 ms |
 | From finding it to the HDR call, median | 2 ms | 2 ms |
 
-The standard error of each mean is about 7 ms, so the 9 ms between the two builds is well inside chance (a look every 250 ms gives 125 ms on average whatever the build). Once a game is found, both builds reach the HDR call in about 2 ms. **Detection is a tie**; the look interval decides it, not the language.
+The standard error of each mean is about 9 ms (12 ms for their difference), so the 9 ms between the two builds is inside chance (a look every 250 ms gives 125 ms on average whatever the build). Once a game is found, both builds reach the HDR call in about 2 ms. **Detection is a tie**; the look interval decides it, not the language.
 
 ## Where the Rust build loses, and why
 
