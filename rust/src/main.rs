@@ -24,6 +24,7 @@ mod scan;
 mod steam;
 mod switchlog;
 mod tray;
+mod ui;
 mod updater;
 
 #[cfg(test)]
@@ -182,6 +183,16 @@ fn main() {
     let owned = Mutex::new(Vec::new());
     let app = APP.get_or_init(|| App { data, guard, log, owned });
     std::panic::set_hook(Box::new(on_panic));
+
+    // Draws the flyout over made-up state into a PNG (ui/render.rs): checks its look. No lock, no icon, no files.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--render-flyout") {
+        std::process::exit(ui::render(&args));
+    }
+    // Only the flyout, over made-up state, for tests that click it (ui/window.rs). No lock, no icon, no engine.
+    if args.iter().any(|a| a == "--flyout-sample") {
+        std::process::exit(ui::flyout_sample(&args));
+    }
 
     // --updated: started by the old version during an update. Wait for it to exit instead of giving up.
     let patience = if args.iter().any(|a| a == "--updated") { 15000 } else { 0 };

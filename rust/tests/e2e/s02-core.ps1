@@ -53,7 +53,8 @@ $p = Start-App $RustExe $d; Started $d; Start-Sleep -Milliseconds 800
 $g = Start-Game 3
 $on = Wait-Lines (Log-Of $d) ' hdr-on .*-> on' 1 3 | Select-Object -First 1
 $state = Join-Path $d 'hdr.state'
-$stateText = if (Test-Path $state) { [IO.File]::ReadAllText($state) } else { '' }
+# The log line comes just before the file is saved, so give the file a moment rather than read in between.
+$stateText = ''; for ($i = 0; $i -lt 40 -and -not $stateText; $i++) { if (Test-Path $state) { $stateText = [IO.File]::ReadAllText($state) }; if (-not $stateText) { Start-Sleep -Milliseconds 25 } }
 Check 's2.3a' ($on -and $stateText -eq "\\?\DISPLAY#FAKE#1`r`n") 'the game starts: HDR is switched on and hdr.state names the display' "$on; hdr.state: $($stateText.Trim()); displays.fake: $((Get-Content (Join-Path $d 'displays.fake')) -join ' ')"
 [void]$g.WaitForExit(6000)
 $gs = Wait-Lines (Log-Of $d) ' grace-start ' 1 3 | Select-Object -First 1
