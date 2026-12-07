@@ -55,7 +55,7 @@ jobs:
           retention-days: 7
 
   # The side-by-side measurement (rust/bench/compare.ps1). Only for the benchmark slice's own pull requests: the
-  # full run takes about two hours. rust/bench/mode says which: "quick" (a trial) or "full".
+  # full run takes about two hours. rust/bench/mode says which: "quick" (a trial), "full", or "detect" (only the detection latency, many starts).
   bench:
     if: startsWith(github.head_ref, 'claude/rust-s10-bench')
     runs-on: windows-latest
@@ -80,7 +80,8 @@ jobs:
         shell: pwsh
         run: |
           $small = Join-Path $PWD 'rust/target/small/release/HdrSwitch.exe'
-          if ((Get-Content rust/bench/mode -Raw).Trim() -eq 'full') { ./rust/bench/compare.ps1 -SmallExe $small } else { ./rust/bench/compare.ps1 -Quick -SmallExe $small }
+          $mode = (Get-Content rust/bench/mode -Raw).Trim()
+          if ($mode -eq 'full') { ./rust/bench/compare.ps1 -SmallExe $small } elseif ($mode -eq 'detect') { ./rust/bench/compare.ps1 -DetectOnly 120 } else { ./rust/bench/compare.ps1 -Quick -SmallExe $small }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

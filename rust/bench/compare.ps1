@@ -3,13 +3,14 @@
 #
 #   pwsh rust/bench/compare.ps1                 the full measurement: 3 runs, 10-minute idle windows (about 2 hours)
 #   pwsh rust/bench/compare.ps1 -Quick          a trial: 1 run, 60-second windows (figures are not for the report)
+#   -DetectOnly <n>                             only the detection latency, n game starts per build, with where the time goes
 #   -SmallExe <path>                            also reports a second Rust exe built for size (opt-level "z"): its size,
 #                                               start-up and process-list look, to show what the smaller build costs
 #
 # For a CI runner or a VM. The C# build can only use the real %AppData%\HdrSwitch and HKCU\Software\HDR Switch, so
 # this script moves that folder aside first and puts it back at the end; the Rust build runs with HDRSWITCH_DATA
 # pointing at a temporary folder and never touches either. It refuses to run outside CI unless told to.
-param([int]$Runs = 3, [int]$IdleSeconds = 600, [int]$MemoryAt = 300, [int]$Starts = 5, [switch]$Quick, [switch]$OnMyOwnMachine, [string]$SmallExe = '')
+param([int]$Runs = 3, [int]$IdleSeconds = 600, [int]$MemoryAt = 300, [int]$Starts = 5, [switch]$Quick, [switch]$OnMyOwnMachine, [string]$SmallExe = '', [int]$DetectOnly = 0)
 $ErrorActionPreference = 'Stop'
 if ($Quick) { $Runs = 1; $IdleSeconds = 60; $MemoryAt = 30; $Starts = 3 }
 if (-not $env:CI -and -not $OnMyOwnMachine) { throw 'This starts the C# build, which uses your real settings folder. Run it on CI or in a VM, or pass -OnMyOwnMachine (the folder is moved aside and put back).' }
@@ -129,6 +130,30 @@ public static class DsBench { public static double Run(Action<List<KeyValuePair<
 $hadData = Test-Path $csData
 try {
     Stop-All
+    if ($DetectOnly -gt 0) {
+        # Detection alone, with many starts: the 250 ms look makes single figures scatter over a quarter second.
+        if (Test-Path $aside) { throw "$aside exists from an earlier run that did not finish: put it back by hand first." }
+        if ($hadData) { Move-Item $csData $aside }
+        $out = [System.Collections.Generic.List[string]]::new()
+        $stat = { param([double[]]$v) $m = ($v | Measure-Object -Average).Average; $sd = [math]::Sqrt((($v | ForEach-Object { ($_ - $m) * ($_ - $m) }) | Measure-Object -Sum).Sum / [math]::Max(1, $v.Count - 1)); "n=$($v.Count) mean $('{0:N1}' -f $m) median $('{0:N1}' -f (Median $v)) min $('{0:N0}' -f ($v | Measure-Object -Minimum).Minimum) max $('{0:N0}' -f ($v | Measure-Object -Maximum).Maximum) sd $('{0:N1}' -f $sd) se $('{0:N1}' -f ($sd / [math]::Sqrt($v.Count)))" }
+        foreach ($round in 1, 2) { foreach ($name in $(if ($round % 2) { 'C#', 'Rust' } else { 'Rust', 'C#' })) {
+            Stop-All; $side = New-Side $name; $p = Start-Side $side; [void](Wait-Line $side.Log ' start version=' 1 30); Start-Sleep -Seconds 35
+            $total = @(); $age = @(); $after = @()
+            for ($i = 1; $i -le [int]($DetectOnly / 2); $i++) {
+                Start-Sleep -Milliseconds (Get-Random -Maximum 1000)
+                $g = Start-Process $game -ArgumentList 1 -PassThru; $null = $g.Handle
+                $on = Wait-Line $side.Log ' hdr-on ' $i 10 | Select-Object -Last 1; $seen = Read-Shared $side.Log | Where-Object { $_ -match ' scan-detected ' } | Select-Object -Last 1
+                if ($on -and $seen) { $total += ((Time-Of $on) - $g.StartTime).TotalMilliseconds; if ($seen -match 'ageMs=(\d+)') { $age += [double]$Matches[1] }; $after += ((Time-Of $on) - (Time-Of $seen)).TotalMilliseconds }
+                [void]$g.WaitForExit(8000); Start-Sleep -Seconds 4
+            }
+            $out.Add("$name, round ${round}: game start to hdr-on line: $(& $stat $total)"); $out.Add("$name, round ${round}: the app's own ageMs at detection: $(& $stat $age)"); $out.Add("$name, round ${round}: scan-detected line to hdr-on line: $(& $stat $after)")
+            $out.Add("$name, round ${round}: each total: $(($total | ForEach-Object { [int]$_ }) -join ' ')")
+            Stop-All
+        } }
+        Write-Host "DETECT-BEGIN"; $out | ForEach-Object { Write-Host $_ }; Write-Host "DETECT-END"
+        Stop-All; Remove-Item $csData -Recurse -Force -ErrorAction SilentlyContinue; if ($hadData -and (Test-Path $aside)) { Move-Item $aside $csData }
+        exit 0
+    }
     if (Test-Path $aside) { throw "$aside exists from an earlier run that did not finish: put it back by hand first." }
     if ($hadData) { Move-Item $csData $aside }
     Write-Host "Display Switch, C# and Rust side by side: $Runs run(s), $IdleSeconds s idle windows, $((Get-Process).Count) processes running"
