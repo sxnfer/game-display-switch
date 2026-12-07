@@ -6,9 +6,17 @@
 
 pub mod colour;
 pub mod games;
+pub mod layout;
 pub mod live;
 pub mod motion;
+#[cfg(windows)]
+pub mod paint;
 pub mod panel;
+pub mod render;
 pub mod roll;
 pub mod sample;
+pub mod shape;
 pub mod sizes;
+
+#[cfg(windows)]
+pub use render::render;
