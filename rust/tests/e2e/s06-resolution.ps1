@@ -106,9 +106,10 @@ Check 's6.3d' ($set -and (Named $l 'apply') -match 'the stretch FAILED' -and (Na
 [void]$g.WaitForExit(6000); [void](Close-Rust $p 3000); Stop-Hard $p
 
 # B4. What cannot be had: a rate the display does not offer, and a mode Windows refuses.
+# (Part A plays a third case on the real display: this runner's driver refuses the temporary mode in both builds.)
 $d = New-Fake 'res-b4' 'dsbench-game.exe 2368x1332@165'; $log = Log-Of $d; $p = Start-Fake $d
-$g = Start-Game 3; $set = Wait-Fake $d 'current=2368x1332@144' $true 5; Start-Sleep -Milliseconds 400; $l = Read-Log $log
-Check 's6.4a' ($set -and (Named $l 'apply') -match 'plan="(?!as-wanted)') 'a rate the display lacks (165 Hz): the nearest lower one it has (144 Hz) is used, and said' (Short (@(Named $l 'apply') + @(Named $l 'hint')))
+$g = Start-Game 3; Start-Sleep -Milliseconds 2000; $l = Read-Log $log
+Check 's6.4a' (-not ((Fake-Line $d) -match 'current=2368') -and (Named $l 'apply') -match '-> unavailable ' -and (Named $l 'hint') -match '165 Hz') 'a rate the display lacks (165 Hz), named in the profile: no other rate is used, nothing is switched, and the user is told' (Short (@(Named $l 'apply') + @(Named $l 'hint')))
 [void]$g.WaitForExit(6000); [void](Close-Rust $p 3000); Stop-Hard $p
 $d = New-Fake 'res-b4r' 'dsbench-game.exe 2368x1332@240' 'refuse=2368x1332@240'; $log = Log-Of $d; $p = Start-Fake $d
 $g = Start-Game 3; Start-Sleep -Milliseconds 2000; $l = Read-Log $log; $p.Refresh()
