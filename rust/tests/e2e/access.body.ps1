@@ -91,14 +91,15 @@ function Told { $f = "$($Sample.Trace).items"; if (-not (Test-Path $f)) { return
     @(Get-Content $f | ForEach-Object { $c = $_ -split "`t"; if ($c.Count -ge 9 -and $c[8] -ne '-') { [pscustomobject]@{ Id = [int]$c[8]; Key = $c[0]; X = [int]$c[1]; Y = [int]$c[2]; W = [int]$c[3]; H = [int]$c[4]; Role = $c[5]; Name = $c[6]; In = $c[7] -eq 'in' } } } | Sort-Object Id) }
 $msaa = @{ button = 0x2B; tab = 0x25; text = 0x29; check = 0x2C; radio = 0x2D; edit = 0x2A; slider = 0x33 }
 function Val([string]$s) { ($s -split '\|', 2)[1] }
+function Num([string]$s) { $v = Val $s; if ($v -match '^-?\d+$') { [int]$v } else { 0 } }   # a refused call has no number
 # Every told item against what the accessible object says about that child id. Returns the differences.
 function Compare-View([string]$view) {
     $told = Told; $wr = [E2E.Rect+R]::new(); [void][E2E.Rect]::GetWindowRect((Flyout-Window).Hwnd, [ref]$wr); $bad = @(); $lines = @()
     foreach ($t in $told) {
-        $c = [E2E.Acc]::Child($t.Id); $state = [int](Val $c[2]); $off = ($state -band 0x10000) -ne 0
-        $lines += "            $($t.Id) $($t.Key): name '$(Val $c[0])' role 0x$('{0:X}' -f [int](Val $c[1])) state 0x$('{0:X}' -f $state) value '$(Val $c[3])' action '$(Val $c[4])' at $(Val $c[5])"
+        $c = [E2E.Acc]::Child($t.Id); $state = (Num $c[2]); $off = ($state -band 0x10000) -ne 0
+        $lines += "            $($t.Id) $($t.Key): name '$(Val $c[0])' role 0x$('{0:X}' -f (Num $c[1])) state 0x$('{0:X}' -f $state) value '$(Val $c[3])' action '$(Val $c[4])' at $(Val $c[5])"
         if ((Val $c[0]) -ne $t.Name) { $bad += "$view $($t.Key): name '$(Val $c[0])', dump '$($t.Name)'" }
-        if ([int](Val $c[1]) -ne $msaa[$t.Role]) { $bad += "$view $($t.Key): role $(Val $c[1]), dump $($t.Role)" }
+        if ((Num $c[1]) -ne $msaa[$t.Role]) { $bad += "$view $($t.Key): role $(Val $c[1]), dump $($t.Role)" }
         if ((Val $c[5]) -ne "$($wr.L + $t.X),$($wr.T + $t.Y),$($t.W),$($t.H)" -and $t.In) { $bad += "$view $($t.Key): at $(Val $c[5]), dump $($wr.L + $t.X),$($wr.T + $t.Y),$($t.W),$($t.H)" }
         if ($off -eq $t.In) { $bad += "$view $($t.Key): offscreen bit $off, dump in=$($t.In)" }
         if ($t.Role -eq 'text' -and (Val $c[4])) { $bad += "$view $($t.Key): a text with an action '$(Val $c[4])'" }
@@ -122,7 +123,7 @@ $acc = [E2E.Acc]::From($w.Hwnd)
 if (-not $acc) { Check 'u4.1a' $false 'the flyout hands a screen reader its accessible object' "AccessibleObjectFromWindow: $([E2E.Acc]::H([E2E.Acc]::Last))"; [E2E.Events]::Stop(); End-Sample; Save-Results 'access'; return }
 Step 'the object is here; asking about the panel'
 $root = [E2E.Acc]::Child(0)
-Check 'u4.1a' ((Val $root[0]) -eq 'Display Switch' -and [int](Val $root[1]) -eq 0x12) 'the flyout hands a screen reader its accessible object: a dialog named Display Switch' "name '$(Val $root[0])', role $(Val $root[1]), state 0x$('{0:X}' -f [int](Val $root[2])), at $(Val $root[5]); the object for child 0: $([E2E.Acc]::GetChild(0)); for child 1: $([E2E.Acc]::GetChild(1))"
+Check 'u4.1a' ((Val $root[0]) -eq 'Display Switch' -and (Num $root[1]) -eq 0x12) 'the flyout hands a screen reader its accessible object: a dialog named Display Switch' "name '$(Val $root[0])', role $(Val $root[1]), state 0x$('{0:X}' -f (Num $root[2])), at $(Val $root[5]); the object for child 0: $([E2E.Acc]::GetChild(0)); for child 1: $([E2E.Acc]::GetChild(1))"
 
 # --- 1-3. Every control and text on each tab: order, name, role, place, hit test -----------------------------------------
 Step 'every child on three tabs'
@@ -135,8 +136,8 @@ Check 'u4.1b' ($okCount -and $v.Count -gt 3) 'it has one child for every control
 Check 'u4.2' ($bad.Count -eq 0) 'each child has the name, role and place of the item in the layout; texts have no action, controls have one; rows scrolled out say offscreen' $(if ($bad.Count) { ($bad | Select-Object -First 12) -join ' ## ' } else { "no difference on three tabs; rows out of view on Games: $offscreen" })
 Check 'u4.3' ($hits.Count -eq 0) 'a hit test at the middle of each child in view gives that child' $(($hits | Select-Object -First 8) -join ' ## ')
 # The chosen tab says selected; a game's switch says checked or not, and its search box holds what was typed.
-$tabs = Told | Where-Object Role -eq 'tab' | ForEach-Object { "$($_.Key)=0x$('{0:X}' -f [int](Val ([E2E.Acc]::Child($_.Id)[2])))" }
-$sel = @(Told | Where-Object Role -eq 'tab' | Where-Object { [int](Val ([E2E.Acc]::Child($_.Id)[2])) -band 2 })
+$tabs = Told | Where-Object Role -eq 'tab' | ForEach-Object { "$($_.Key)=0x$('{0:X}' -f (Num ([E2E.Acc]::Child($_.Id)[2])))" }
+$sel = @(Told | Where-Object Role -eq 'tab' | Where-Object { (Num ([E2E.Acc]::Child($_.Id)[2])) -band 2 })
 foreach ($ch in 'c', 'y') { Post 0x0102 ([int][char]$ch) 0; Start-Sleep -Milliseconds 250 }
 $edit = Told | Where-Object Role -eq 'edit' | Select-Object -First 1; $typed = if ($edit) { Val ([E2E.Acc]::Child($edit.Id)[3]) }
 Check 'u4.2b' ($sel.Count -eq 1 -and $sel[0].Key -eq 'tab:games' -and $typed -eq 'cy') 'the chosen tab says selected, and the search box''s value is what was typed' "tab states: $($tabs -join ', '); search value: '$typed'"
@@ -147,23 +148,23 @@ Step 'focus'
 [void][E2E.Events]::Take(); $n = (Trace-Lines).Count; Key 0x09; Key 0x09; Start-Sleep -Milliseconds 300; $after = New-Lines $n; $heard = [E2E.Events]::Take()
 $ev = @($after | Where-Object { $_ -match '^event EVENT_OBJECT_FOCUS (\d+) ' }); $lastId = if ($ev.Count) { [int](($ev[-1] -split ' ')[2]) } else { -1 }
 $focusEvents = @($heard | Where-Object { $_ -match '^8005 -4 ' }); $now = [E2E.Acc]::Focus()
-$st = if ($lastId -gt 0) { [int](Val ([E2E.Acc]::Child($lastId)[2])) } else { 0 }
+$st = if ($lastId -gt 0) { (Num ([E2E.Acc]::Child($lastId)[2])) } else { 0 }
 Check 'u4.4' ($ev.Count -eq 2 -and $focusEvents.Count -ge 2 -and $focusEvents[-1] -eq "8005 -4 $lastId" -and $now -eq "ok|$lastId" -and ($st -band 4)) 'each Tab raises a focus event for the child that took the focus, and the object names it as the focused child' "trace: $($ev -join ' | '); heard by a hook in this process: $($heard -join ', '); focused child: $now; its state 0x$('{0:X}' -f $st)"
 
 Step 'actions'
 # --- 5-6. A switch flipped, and a screen reader's own "press" ---------------------------------------------------------------
 [void](Click (Find-Item 'tab:settings')); $sw1 = Told | Where-Object { $_.Role -eq 'check' -and $_.Name -match '^SDR while recording' } | Select-Object -First 1
 if ($sw1) {
-    $before = [int](Val ([E2E.Acc]::Child($sw1.Id)[2])); [void][E2E.Events]::Take(); $n = (Trace-Lines).Count
+    $before = (Num ([E2E.Acc]::Child($sw1.Id)[2])); [void][E2E.Events]::Take(); $n = (Trace-Lines).Count
     $hr = [E2E.Acc]::Do($sw1.Id); Start-Sleep -Milliseconds 600; $after = New-Lines $n; $heard = [E2E.Events]::Take()
-    $sw2 = Told | Where-Object { $_.Key -eq $sw1.Key } | Select-Object -First 1; $then = [int](Val ([E2E.Acc]::Child($sw2.Id)[2]))
+    $sw2 = Told | Where-Object { $_.Key -eq $sw1.Key } | Select-Object -First 1; $then = (Num ([E2E.Acc]::Child($sw2.Id)[2]))
     Check 'u4.6a' ($hr -eq 'ok' -and ($after -match '^sent SetSdrWhileRecording\((true|false)\)$')) 'the default action on a switch does what a click does' "accDoDefaultAction: $hr; $($after -join ' | ')"
     Write-Host "         its state: 0x$('{0:X}' -f $before) -> 0x$('{0:X}' -f $then) (the sample's made-up engine may not flip it); events heard: $($heard -join ', ')"
 } else { Check 'u4.6a' $false 'the default action on a switch does what a click does' 'no "SDR while recording" switch among the told items' }
 # With the focus on the switch, Space flips it and the change is announced (the C# announces the focused item only).
 $guard = 0; do { Key 0x09; $guard++ } while ((Val ([E2E.Acc]::Focus())) -ne "$((Told | Where-Object { $_.Name -match '^Start with Windows' } | Select-Object -First 1).Id)" -and $guard -lt 40)
-$f = [int](Val ([E2E.Acc]::Focus())); $before = [int](Val ([E2E.Acc]::Child($f)[2])); [void][E2E.Events]::Take(); $n = (Trace-Lines).Count
-Key 0x20; Start-Sleep -Milliseconds 500; $after = New-Lines $n; $heard = [E2E.Events]::Take(); $then = [int](Val ([E2E.Acc]::Child($f)[2]))
+$f = (Num ([E2E.Acc]::Focus())); $before = (Num ([E2E.Acc]::Child($f)[2])); [void][E2E.Events]::Take(); $n = (Trace-Lines).Count
+Key 0x20; Start-Sleep -Milliseconds 500; $after = New-Lines $n; $heard = [E2E.Events]::Take(); $then = (Num ([E2E.Acc]::Child($f)[2]))
 Check 'u4.5' (($after -match '^sent SetStartWithWindows') -and ((($before -bxor $then) -band 0x10) -eq 0 -or ($heard -contains "800A -4 $f"))) 'Space on the focused switch sends its command; when its checked state changes, a state-change event is raised for it' "focused child $f after $guard Tabs; state 0x$('{0:X}' -f $before) -> 0x$('{0:X}' -f $then); trace: $($after -join ' | '); heard: $($heard -join ', ')"
 [void](Click (Find-Item 'tab:live')); $pause = Told | Where-Object { $_.Name -match '^Pause' -and $_.Role -eq 'button' } | Select-Object -First 1
 $n = (Trace-Lines).Count; $hr = if ($pause) { [E2E.Acc]::Do($pause.Id) } else { 'no Pause button told' }; Start-Sleep -Milliseconds 600; $after = New-Lines $n
@@ -172,7 +173,7 @@ Check 'u4.6b' ($hr -eq 'ok' -and ($after -contains 'sent SetPaused(true)')) 'the
 Step 'held across changes'
 # --- 7. A screen reader that holds on while the flyout changes ----------------------------------------------------------------
 $sync = [E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestSync'); $toggle = [E2E.Win]::RegisterWindowMessageW('HdrSwitch.TestToggle')
-$many = [int](Val ([E2E.Acc]::Count())); Post $sync 5 0; Start-Sleep -Milliseconds 600; $fewer = [int](Val ([E2E.Acc]::Count()))
+$many = (Num ([E2E.Acc]::Count())); Post $sync 5 0; Start-Sleep -Milliseconds 600; $fewer = (Num ([E2E.Acc]::Count()))
 $gone = [E2E.Acc]::Child(500); $neg = [E2E.Acc]::Child(-3)
 Post $toggle 0 0; Start-Sleep -Milliseconds 900; $hidden = [E2E.Acc]::Child(1); $doHidden = [E2E.Acc]::Do(1); Start-Sleep -Milliseconds 300
 $s.P.Refresh()
